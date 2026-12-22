@@ -7,6 +7,7 @@ import os
 import math
 import random
 import base64
+import html
 from datetime import datetime, timezone, timedelta
 
 st.set_page_config(page_title="BizGame Ver.3 シミュレーター", layout="wide")
@@ -38,6 +39,42 @@ DEFAULT_MARKET_PARAMS = {
     'adv_total_demand': 8000, 'adv_bottleneck_factor': 1.0,
     'adv_mat_price': 20, 'adv_base_salary': 5000, 'adv_hiring_cost': 2500, 'adv_firing_cost': 3500,
     'adv_inventory_cost_rate': 0.20, 'adv_dumping_limit': 50, 'adv_high_price_limit': 300,
+}
+
+# セグメント別詳細一覧の2行ヘッダ定義
+SEG_HEADER_2LINE = {
+    "チーム": "チーム",
+    "セグメント": "セグメント",
+    "販売単価": "販売単価<br>(千円)",
+    "販売数量": "販売数量<br>(個)",
+    "市場シェア": "市場シェア<br>(%)",
+    "売上高": "売上高<br>(千円)",
+    "売上原価": "売上原価<br>(千円)",
+    "広告費": "広告費<br>(千円)",
+    "研究開発費": "研究開発費<br>(千円)",
+    "R&D結果": "R&D<br>判定結果",
+    "無形資産加算額": "無形資産<br>加算額",
+    "セグメント利益": "セグメント<br>利益",
+    "期首材料棚卸高": "期首材料<br>棚卸高",
+    "当期材料仕入高": "当期材料<br>仕入高",
+    "期末材料棚卸高(評価損前)": "期末材料<br>(評価損前)",
+    "当期材料費": "当期<br>材料費",
+    "当期労務費": "当期<br>労務費",
+    "減価償却費": "減価<br>償却費",
+    "材料評価損(原価算入)": "材料評価損<br>(原価算入)",
+    "当期製品製造原価": "当期製品<br>製造原価",
+    "遊休製造費用(原価直課)": "遊休製造費<br>(原価直課)",
+    "期首材料在庫数量": "期首材料<br>在庫数",
+    "当期材料仕入数量": "当期材料<br>仕入数",
+    "期末材料在庫数量": "期末材料<br>在庫数",
+    "期末材料在庫金額": "期末材料<br>在庫金額",
+    "期首製品在庫数量": "期首製品<br>在庫数",
+    "当期製品完成数量": "当期製品<br>完成数",
+    "期末製品在庫数量": "期末製品<br>在庫数",
+    "期末製品在庫金額": "期末製品<br>在庫金額",
+    "製品評価損(P/L計上)": "製品評価損<br>(P/L計上)",
+    "当期完成品製造単価": "当期完成品<br>製造単価",
+    "期末無形資産": "期末<br>無形資産"
 }
 
 # =============================================================================
@@ -282,6 +319,124 @@ def style_all_bs(df):
         return ["" for _ in col]
     return df.style.format({c: fmt_int_clean for c in df.columns if c != "チーム"}).apply(_highlight_col, axis=0)
 
+def render_segment_sticky_table(df_seg):
+    """セグメント別詳細一覧：2行ヘッダ＋縦横スクロール固定（チーム・セグメント列＆ヘッダ行）"""
+    css = (
+        "<style>"
+        ".seg-table-wrap {"
+        "  max-height: 540px;"
+        "  overflow: auto;"
+        "  border: 1px solid #cbd5e1;"
+        "  border-radius: 10px;"
+        "  background: #ffffff;"
+        "  box-shadow: 0 2px 8px rgba(15, 23, 42, 0.06);"
+        "}"
+        ".seg-sticky-table {"
+        "  border-collapse: separate;"
+        "  border-spacing: 0;"
+        "  width: max-content;"
+        "  min-width: 100%;"
+        "  font-size: 13px;"
+        "  color: #0f172a;"
+        "  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Hiragino Sans', 'Meiryo', sans-serif;"
+        "}"
+        ".seg-sticky-table th, .seg-sticky-table td {"
+        "  padding: 7px 10px;"
+        "  border-bottom: 1px solid #e2e8f0;"
+        "  border-right: 1px solid #e2e8f0;"
+        "  white-space: nowrap;"
+        "  box-sizing: border-box;"
+        "}"
+        ".seg-sticky-table thead th {"
+        "  position: sticky;"
+        "  top: 0;"
+        "  z-index: 3;"
+        "  background: #1e293b;"
+        "  color: #f8fafc;"
+        "  font-weight: 600;"
+        "  text-align: center;"
+        "  line-height: 1.32;"
+        "  vertical-align: middle;"
+        "  border-bottom: 2px solid #0f172a;"
+        "  border-right: 1px solid #334155;"
+        "}"
+        ".seg-sticky-table td.num { text-align: right; font-variant-numeric: tabular-nums; }"
+        ".seg-sticky-table td.txt { text-align: center; }"
+        ".seg-sticky-table td.neg { color: #dc2626; font-weight: 700; }"
+        ".seg-sticky-table tbody tr:nth-child(even) td { background: #f8fafc; }"
+        ".seg-sticky-table tbody tr:nth-child(odd) td { background: #ffffff; }"
+        ".seg-sticky-table tbody tr:hover td { background: #eff6ff; }"
+        /* 1列目（チーム）固定 */
+        ".seg-sticky-table th.col-fix-1, .seg-sticky-table td.col-fix-1 {"
+        "  position: sticky;"
+        "  left: 0;"
+        "  width: 84px;"
+        "  min-width: 84px;"
+        "  max-width: 84px;"
+        "  text-align: left;"
+        "  font-weight: 700;"
+        "}"
+        ".seg-sticky-table td.col-fix-1 { z-index: 2; background: #f1f5f9; }"
+        ".seg-sticky-table tbody tr:nth-child(even) td.col-fix-1 { background: #e8eef5; }"
+        ".seg-sticky-table tbody tr:hover td.col-fix-1 { background: #dbeafe; }"
+        ".seg-sticky-table thead th.col-fix-1 { z-index: 5; text-align: center; }"
+        /* 2列目（セグメント）固定 */
+        ".seg-sticky-table th.col-fix-2, .seg-sticky-table td.col-fix-2 {"
+        "  position: sticky;"
+        "  left: 84px;"
+        "  width: 76px;"
+        "  min-width: 76px;"
+        "  max-width: 76px;"
+        "  text-align: center;"
+        "  font-weight: 600;"
+        "  border-right: 2px solid #94a3b8;"
+        "  box-shadow: 2px 0 4px rgba(15, 23, 42, 0.08);"
+        "}"
+        ".seg-sticky-table td.col-fix-2 { z-index: 2; background: #f1f5f9; }"
+        ".seg-sticky-table tbody tr:nth-child(even) td.col-fix-2 { background: #e8eef5; }"
+        ".seg-sticky-table tbody tr:hover td.col-fix-2 { background: #dbeafe; }"
+        ".seg-sticky-table thead th.col-fix-2 { z-index: 5; border-right: 2px solid #64748b; }"
+        "</style>"
+    )
+
+    cols = list(df_seg.columns)
+    thead_cells = []
+    for idx, c in enumerate(cols):
+        label_html = SEG_HEADER_2LINE.get(c, html.escape(str(c)))
+        cls = "col-fix-1" if idx == 0 else ("col-fix-2" if idx == 1 else "")
+        cls_attr = f' class="{cls}"' if cls else ""
+        thead_cells.append(f"<th{cls_attr}>{label_html}</th>")
+
+    tbody_rows = []
+    for _, row in df_seg.iterrows():
+        tds = []
+        for idx, c in enumerate(cols):
+            val = row[c]
+            if idx == 0:
+                tds.append(f'<td class="col-fix-1">{html.escape(str(val))}</td>')
+            elif idx == 1:
+                tds.append(f'<td class="col-fix-2">{html.escape(str(val))}</td>')
+            elif c == "R&D結果":
+                tds.append(f'<td class="txt">{html.escape(str(val))}</td>')
+            elif c == "市場シェア":
+                tds.append(f'<td class="num">{safe_float(val):.1f}%</td>')
+            elif c == "当期完成品製造単価":
+                tds.append(f'<td class="num">{safe_float(val):,.1f}</td>')
+            else:
+                v_num = safe_float(val, 0.0)
+                neg_cls = " neg" if (c == "セグメント利益" and v_num <= -0.5) else ""
+                tds.append(f'<td class="num{neg_cls}">{fmt_int_clean(v_num)}</td>')
+        tbody_rows.append("<tr>" + "".join(tds) + "</tr>")
+
+    table_html = (
+        css
+        + '<div class="seg-table-wrap"><table class="seg-sticky-table">'
+        + "<thead><tr>" + "".join(thead_cells) + "</tr></thead>"
+        + "<tbody>" + "".join(tbody_rows) + "</tbody>"
+        + "</table></div>"
+    )
+    st.markdown(table_html, unsafe_allow_html=True)
+
 def reset_game_data(keep_profiles=False):
     """全12チームと市場状態を第1期の初期状態へリセット（PINと市場環境設定は保持）"""
     m_doc = db.collection('market_state').document('current').get()
@@ -359,7 +514,7 @@ def render_login_banner(message):
     else:
         bg_css = "background: linear-gradient(135deg, #071126 0%, #102549 55%, #08152d 100%);"
 
-    html = f"""
+    html_banner = f"""
     <style>
         .bizgame-hero {{
             {bg_css}
@@ -464,7 +619,7 @@ def render_login_banner(message):
         <div class="bizgame-footer-note">{message}</div>
     </div>
     """
-    st.markdown(html, unsafe_allow_html=True)
+    st.markdown(html_banner, unsafe_allow_html=True)
 
 def render_team_roster(active_teams_list, all_teams_data):
     """参加チーム・会社名・社員名簿一覧の共通表示コンポーネント"""
@@ -1415,7 +1570,7 @@ def render_all_teams_intelligence(all_teams_data, current_turn, view_t, is_lates
 
     with t_seg:
         if seg_data_list:
-            st.caption("金額単位：千円 ／ 数量単位：個 ／ 市場シェア：販売数量ベース (%)")
+            st.caption("金額単位：千円 ／ 数量単位：個 ／ 市場シェア：販売数量ベース (%) ※ヘッダ行と左端2列（チーム・セグメント）はスクロール時に固定されます")
             seg_filter = st.radio(
                 "表示するセグメント",
                 ["すべて", "汎用品", "中間品", "先端品"],
@@ -1426,19 +1581,7 @@ def render_all_teams_intelligence(all_teams_data, current_turn, view_t, is_lates
             if seg_filter != "すべて":
                 df_seg = df_seg[df_seg["セグメント"] == seg_filter]
 
-            text_cols = ["チーム", "セグメント", "R&D結果"]
-            fmt_dict = {}
-            for c in df_seg.columns:
-                if c in text_cols:
-                    continue
-                elif c == "市場シェア":
-                    fmt_dict[c] = "{:.1f}%"
-                elif c == "当期完成品製造単価":
-                    fmt_dict[c] = "{:,.1f}"
-                else:
-                    fmt_dict[c] = fmt_int_clean
-
-            st.dataframe(df_seg.style.format(fmt_dict), use_container_width=True, hide_index=True)
+            render_segment_sticky_table(df_seg)
         else:
             st.info(f"第 {view_t} 期のデータがありません。")
 
