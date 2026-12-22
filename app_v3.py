@@ -466,6 +466,23 @@ def render_login_banner(message):
     """
     st.markdown(html, unsafe_allow_html=True)
 
+def render_team_roster(active_teams_list, all_teams_data):
+    """参加チーム・会社名・社員名簿一覧の共通表示コンポーネント"""
+    roster_rows = []
+    for t_name in active_teams_list:
+        td = (all_teams_data or {}).get(t_name, {})
+        mems = get_team_members(td)
+        roster_rows.append({
+            "チーム": t_name,
+            "会社名": str(td.get('company_name', '')).strip() or "（未登録）",
+            "社員1": mems[0],
+            "社員2": mems[1],
+            "社員3": mems[2],
+            "社員4": mems[3],
+            "社員5": mems[4]
+        })
+    st.dataframe(pd.DataFrame(roster_rows), use_container_width=True, hide_index=True)
+
 def render_rule_guide(market):
     """公式ルールガイド（メイン画面タブ表示用・市場設定と動的連動）"""
     gen_fail_pct = int(round(get_rd_fail_rate(market, 'gen') * 100))
@@ -1504,7 +1521,7 @@ if user_role == "プレイヤー (各チーム)":
     ):
         with st.form(f"profile_form_{selected_team}"):
             comp_input = st.text_input(
-                "会社名（企業価値・利益剰余金のランキングに表示されます）",
+                "会社名（企業価値・利益剰余金のランキングおよび参加者名簿に表示されます）",
                 value=current_company_name,
                 placeholder="例：早稲田セミコンダクター株式会社"
             )
@@ -1660,11 +1677,11 @@ if user_role == "プレイヤー (各チーム)":
             st.rerun()
 
     st.markdown("---")
+    all_teams_cache = get_all_teams(active_teams_list)
     history = team_data.get('history') or {}
     available_turns = sorted([int(k) for k in history.keys() if str(k).isdigit()], reverse=True)
 
     if current_turn > 1 and available_turns:
-        all_teams_cache = get_all_teams(active_teams_list)
         col_title, col_sel = st.columns([3, 1])
         with col_sel:
             selected_turn_int = st.selectbox(
@@ -1728,11 +1745,12 @@ if user_role == "プレイヤー (各チーム)":
                 else:
                     st.info(f"**{label}：{rd_label}**\n\n当期のR&D投資なし（失敗率 {f_pct}% / 大成功率 {g_pct}%）")
 
-        tab_fs, tab_seg, tab_intel, tab_others, tab_rules = st.tabs([
+        tab_fs, tab_seg, tab_intel, tab_others, tab_roster, tab_rules = st.tabs([
             "📑 自社 財務諸表",
             "🧩 自社 セグメント別管理会計",
             "🕵️ 競合インテリジェンス情報",
             "📄 他社 個別財務諸表",
+            "👥 会社名・参加者名簿",
             "📖 公式ルールガイド"
         ])
 
@@ -1950,10 +1968,17 @@ if user_role == "プレイヤー (各チーム)":
             else:
                 st.info("他の参加チームがありません。")
 
+        with tab_roster:
+            st.markdown("### 👥 参加チーム・会社名・参加者名簿一覧")
+            render_team_roster(active_teams_list, all_teams_cache)
+
         with tab_rules:
             render_rule_guide(market)
     else:
-        (tab_rules_t1,) = st.tabs(["📖 公式ルールガイド"])
+        tab_roster_t1, tab_rules_t1 = st.tabs(["👥 会社名・参加者名簿", "📖 公式ルールガイド"])
+        with tab_roster_t1:
+            st.markdown("### 👥 参加チーム・会社名・参加者名簿一覧")
+            render_team_roster(active_teams_list, all_teams_cache)
         with tab_rules_t1:
             render_rule_guide(market)
 
@@ -1966,7 +1991,7 @@ elif user_role == "ギャラリー (観戦・閲覧)":
     col_ghdr, col_gref = st.columns([4, 1])
     with col_ghdr:
         st.title(f"👀 ギャラリーモード（観戦・閲覧専用） - 第 {current_turn} 期")
-        st.caption("※パスワード不要でゲームの進行状況と各チームの財務諸表・ランキングを閲覧できます（金額単位：千円）。")
+        st.caption("※パスワード不要でゲームの進行状況と各チームの財務諸表・ランキング・参加者名簿を閲覧できます（金額単位：千円）。")
     with col_gref:
         st.markdown("<div style='padding-top: 18px;'></div>", unsafe_allow_html=True)
         if st.button("🔄 最新状態に更新", use_container_width=True, key="gallery_refresh"):
@@ -2004,9 +2029,10 @@ elif user_role == "ギャラリー (観戦・閲覧)":
         with col_gtitle:
             st.subheader(f"📊 第 {view_t} 期 公開業績レポート")
 
-        g_tab_all, g_tab_indiv, g_tab_rules = st.tabs([
+        g_tab_all, g_tab_indiv, g_tab_roster, g_tab_rules = st.tabs([
             "🏆 全チーム ランキング & 業績一覧",
             "📄 各チーム 個別財務諸表 (P/L・B/S)",
+            "👥 会社名・参加者名簿",
             "📖 公式ルールガイド"
         ])
 
@@ -2027,11 +2053,18 @@ elif user_role == "ギャラリー (観戦・閲覧)":
             else:
                 st.info("参加チームが設定されていません。")
 
+        with g_tab_roster:
+            st.markdown("### 👥 参加チーム・会社名・参加者名簿一覧")
+            render_team_roster(active_teams_list, all_teams_data)
+
         with g_tab_rules:
             render_rule_guide(market)
     else:
         st.info("現在 第 1 期 が進行中です。第 1 期の決算処理が完了すると、全チームのランキングや各チームの財務諸表がここに表示されます。")
-        (g_tab_rules_t1,) = st.tabs(["📖 公式ルールガイド"])
+        g_tab_roster_t1, g_tab_rules_t1 = st.tabs(["👥 会社名・参加者名簿", "📖 公式ルールガイド"])
+        with g_tab_roster_t1:
+            st.markdown("### 👥 参加チーム・会社名・参加者名簿一覧")
+            render_team_roster(active_teams_list, all_teams_data)
         with g_tab_rules_t1:
             render_rule_guide(market)
 
@@ -2100,20 +2133,7 @@ elif user_role == "ゲーム管理者":
 
     # --- 管理者向け：チーム・会社名・社員名簿一覧 ---
     with st.expander("👥 参加チーム・会社名・社員名簿一覧を見る"):
-        roster_rows = []
-        for t_name in active_teams_list:
-            td = all_teams_data.get(t_name, {})
-            mems = get_team_members(td)
-            roster_rows.append({
-                "チーム": t_name,
-                "会社名": str(td.get('company_name', '')).strip() or "（未登録）",
-                "社員1": mems[0],
-                "社員2": mems[1],
-                "社員3": mems[2],
-                "社員4": mems[3],
-                "社員5": mems[4]
-            })
-        st.dataframe(pd.DataFrame(roster_rows), use_container_width=True, hide_index=True)
+        render_team_roster(active_teams_list, all_teams_data)
 
     with st.expander("🧪 テスト用ツール（未提出チームの一括入力）"):
         st.caption("試験運転用です。未提出の参加チームすべてにランダムな意思決定データを自動入力し、提出済みにします。")
