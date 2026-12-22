@@ -366,7 +366,7 @@ def render_segment_sticky_table(df_seg):
         ".seg-sticky-table tbody tr:nth-child(even) td { background: #f8fafc; }"
         ".seg-sticky-table tbody tr:nth-child(odd) td { background: #ffffff; }"
         ".seg-sticky-table tbody tr:hover td { background: #eff6ff; }"
-        /* 1列目（チーム）固定 */
+        # 1列目（チーム）固定 
         ".seg-sticky-table th.col-fix-1, .seg-sticky-table td.col-fix-1 {"
         "  position: sticky;"
         "  left: 0;"
@@ -380,7 +380,7 @@ def render_segment_sticky_table(df_seg):
         ".seg-sticky-table tbody tr:nth-child(even) td.col-fix-1 { background: #e8eef5; }"
         ".seg-sticky-table tbody tr:hover td.col-fix-1 { background: #dbeafe; }"
         ".seg-sticky-table thead th.col-fix-1 { z-index: 5; text-align: center; }"
-        /* 2列目（セグメント）固定 */
+        # 2列目（セグメント）固定 
         ".seg-sticky-table th.col-fix-2, .seg-sticky-table td.col-fix-2 {"
         "  position: sticky;"
         "  left: 84px;"
