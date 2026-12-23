@@ -26,10 +26,14 @@ DEFAULT_SHARE_CARRYOVER_RATES = {'gen': 0.10, 'mid': 0.20, 'adv': 0.30}
 # 企業価値算定の資本コスト（株主期待収益率 10%）
 DEFAULT_COST_OF_EQUITY = 0.10
 
+# 借入金の上限（デフォルト 1,000,000 千円 ＝ 10億円）
+DEFAULT_MAX_DEBT_LIMIT = 1000000
+
 # 市場パラメータのフォールバック既定値（DBキー欠損時の防御用）
 DEFAULT_MARKET_PARAMS = {
     'base_interest_rate': 0.05,
     'tax_rate': 0.40,
+    'max_debt_limit': DEFAULT_MAX_DEBT_LIMIT,
     'gen_total_demand': 18000, 'gen_bottleneck_factor': 1.0,
     'gen_mat_price': 5, 'gen_base_salary': 2000, 'gen_hiring_cost': 1000, 'gen_firing_cost': 1500,
     'gen_inventory_cost_rate': 0.10, 'gen_dumping_limit': 15, 'gen_high_price_limit': 100,
@@ -161,6 +165,9 @@ def get_share_carryover_rate(market, seg):
 
 def get_cost_of_equity(market):
     return clamp(safe_float(market.get('cost_of_equity'), DEFAULT_COST_OF_EQUITY), 0.01, 0.50)
+
+def get_max_debt_limit(market):
+    return max(0, safe_int(market.get('max_debt_limit', DEFAULT_MAX_DEBT_LIMIT), DEFAULT_MAX_DEBT_LIMIT))
 
 def get_team_data(team_name):
     doc = db.collection('teams').document(team_name).get()
@@ -366,7 +373,7 @@ def render_segment_sticky_table(df_seg):
         ".seg-sticky-table tbody tr:nth-child(even) td { background: #f8fafc; }"
         ".seg-sticky-table tbody tr:nth-child(odd) td { background: #ffffff; }"
         ".seg-sticky-table tbody tr:hover td { background: #eff6ff; }"
-        # 1列目（チーム）固定 
+        # 1列目（チーム）固定
         ".seg-sticky-table th.col-fix-1, .seg-sticky-table td.col-fix-1 {"
         "  position: sticky;"
         "  left: 0;"
@@ -380,7 +387,7 @@ def render_segment_sticky_table(df_seg):
         ".seg-sticky-table tbody tr:nth-child(even) td.col-fix-1 { background: #e8eef5; }"
         ".seg-sticky-table tbody tr:hover td.col-fix-1 { background: #dbeafe; }"
         ".seg-sticky-table thead th.col-fix-1 { z-index: 5; text-align: center; }"
-        # 2列目（セグメント）固定 
+        # 2列目（セグメント）固定
         ".seg-sticky-table th.col-fix-2, .seg-sticky-table td.col-fix-2 {"
         "  position: sticky;"
         "  left: 84px;"
@@ -657,6 +664,7 @@ def render_rule_guide(market):
     adv_carry_pct = int(round(get_share_carryover_rate(market, 'adv') * 100))
 
     coe_pct = int(round(get_cost_of_equity(market) * 100))
+    max_debt_limit = get_max_debt_limit(market)
 
     st.markdown("## 📖 公式ルールガイド")
     st.caption("※本シミュレーション内の金額はすべて **千円単位**（例：100,000 千円 ＝ 1億円）で表記・入力します。")
@@ -722,17 +730,37 @@ def render_rule_guide(market):
       * **🚀 先端品：** 失敗(0倍) **{adv_fail_pct}%** ／ 通常成功(1倍) **{adv_norm_pct}%** ／ 大成功(3倍) **{adv_great_pct}%**
     """)
 
-    st.markdown("### 5. 生産・原価計算・在庫評価損")
+    st.markdown("### 5. 生産・人件費・原価計算・在庫評価損")
+    st.markdown("**技術者1人あたりの給料・採用費・解雇費（1期＝1年）**")
+
+    hr_rows = []
+    for seg, label in [('gen', '📦 汎用品 (Generic)'), ('mid', '🚙 中間品 (Middle)'), ('adv', '🚀 先端品 (Advanced)')]:
+        sal = safe_int(m_param(market, f'{seg}_base_salary'))
+        hire = safe_int(m_param(market, f'{seg}_hiring_cost'))
+        fire = safe_int(m_param(market, f'{seg}_firing_cost'))
+        monthly_man = (sal * 1000) / 12.0 / 10000.0
+        monthly_k = sal / 12.0
+        hr_rows.append({
+            "セグメント": label,
+            "給料（年額 / 1期）": f"{sal:,} 千円（{sal/10:.0f}万円）",
+            "月額換算（÷12ヶ月）": f"約 {monthly_man:.1f}万円（約 {monthly_k:.0f}千円）",
+            "採用費（1人）": f"{hire:,} 千円",
+            "解雇費（1人）": f"{fire:,} 千円"
+        })
+    st.dataframe(pd.DataFrame(hr_rows), use_container_width=True, hide_index=True)
+
     st.markdown("""
+    * **給料・労務費の発生ルール：** 新規採用した技術者には**採用した当期から**給料が発生します。解雇した技術者には当期から給料はかからず、解雇費のみ発生します。給料・採用費・解雇費はすべて「当期労務費」として製造原価報告書（C/R）に算入され、当期中に現金支出されます。
     * **材料の使用量：** **製品1個の生産につき、材料1個を使用します**（製品1個 ＝ 材料1個）。
     * **生産量の上限（ボトルネック）：** 実際の生産数量は「設備能力」「人員能力」「利用可能な材料在庫数」の**最も低い数値**に制限されます。
-    * **労務費と減価償却費：** 技術者の給与に加え、採用費・解雇費も製造労務費に含まれます。設備は毎期、取得原価の20%ずつ定額償却されます。
+    * **減価償却費：** 設備は毎期、取得原価の20%ずつ定額償却されます。
     * **在庫評価損の処理：** **材料評価損**は製造原価報告書（C/R）を通じて当期製造原価に算入され、**製品評価損**は損益計算書（P/L）に表示されます。
     * **生産ゼロ時（遊休時）の処理：** 材料不足等で生産数量が0個となった期に発生した労務費・減価償却費・材料評価損は、製品在庫へ計上せず「遊休製造費用」として当期の売上原価へ直接計上します。
     """)
 
-    st.markdown("### 6. 財務・金利・ペナルティ")
-    st.markdown("""
+    st.markdown("### 6. 財務・借入上限・金利・ペナルティ")
+    st.markdown(f"""
+    * **借入金の上限（融資枠）：** 現在の借入上限は **{max_debt_limit:,} 千円（{max_debt_limit/100000:.1f}億円）** です（通常借入金と緊急借入金の合計残高が上限を超える新規借入はできません。返済はいつでも可能です。上限額は市場環境に応じて管理者が調整する場合があります）。
     * **適用金利の基準：** 各期の通常借入金に適用される金利は、**期首の貸借対照表（自己資本比率）** に基づいて決定されます。
     * **債務超過ペナルティ：** 期首純資産がマイナスの場合、適用金利が **20%** に跳ね上がります。
     * **緊急融資（自動発動）：** 期末に現預金がマイナスになった場合、不足分が年利 **20%** の「緊急借入金」として自動調達されます（次期以降、借入欄にマイナスを入力すると緊急借入金から優先返済されます）。
@@ -765,11 +793,17 @@ def tx_submit_decision(transaction, market_ref, team_ref, expected_session, expe
     if current_version != expected_version:
         return False, "他の端末またはタブで先に更新が行われました。画面を再読込して最新状態を確認してください。"
 
-    # 小数端数がある借入残高も完済できるよう切り上げ上限で判定
+    # 借入返済上限・借入上限（融資枠）のチェック
     total_debt_now = safe_float(t_data.get('debt', 0)) + safe_float(t_data.get('emergency_debt', 0))
     max_repay = int(math.ceil(max(0.0, total_debt_now)))
-    if safe_int(decision.get('borrowing', 0)) < -max_repay:
+    borrowing_val = safe_int(decision.get('borrowing', 0))
+    if borrowing_val < -max_repay:
         return False, f"返済額が現在の借入残高合計（{max_repay:,.0f} 千円）を超えています。"
+
+    max_debt_limit = get_max_debt_limit(m_data)
+    if borrowing_val > 0 and (total_debt_now + borrowing_val) > max_debt_limit + 1e-6:
+        avail_borrow = max(0, int(math.floor(max_debt_limit - total_debt_now)))
+        return False, f"新規借入額が借入上限（{max_debt_limit:,.0f} 千円）を超えています（現在の新規借入可能枠：{avail_borrow:,.0f} 千円）。"
 
     for seg, label in [('gen', '汎用品'), ('mid', '中間品'), ('adv', '先端品')]:
         if safe_int(decision.get(f'{seg}_fire', 0)) > safe_int(t_data.get(f'{seg}_engineers', 0)):
@@ -1611,6 +1645,7 @@ mid_carry_pct = int(round(get_share_carryover_rate(market, 'mid') * 100))
 adv_carry_pct = int(round(get_share_carryover_rate(market, 'adv') * 100))
 
 coe_pct = int(round(get_cost_of_equity(market) * 100))
+max_debt_limit = get_max_debt_limit(market)
 
 st.sidebar.title("ログイン")
 user_role = st.sidebar.radio("モード選択", ["プレイヤー (各チーム)", "ギャラリー (観戦・閲覧)", "ゲーム管理者"])
@@ -1700,20 +1735,31 @@ if user_role == "プレイヤー (各チーム)":
 
         em_debt_now = safe_float(team_data.get('emergency_debt', 0))
         normal_debt_now = safe_float(team_data.get('debt', 0))
-        max_repay = int(math.ceil(max(0.0, normal_debt_now + em_debt_now)))
-        default_borrowing = max(-max_repay, safe_int(prev_dec.get('borrowing', 0)))
+        total_debt_now = normal_debt_now + em_debt_now
+        max_repay = int(math.ceil(max(0.0, total_debt_now)))
+        max_new_borrow = max(0, int(math.floor(max_debt_limit - total_debt_now)))
+        default_borrowing = clamp(safe_int(prev_dec.get('borrowing', 0)), -max_repay, max_new_borrow)
 
         with st.form(f"decision_form_{selected_team}_s{current_session_id}_t{current_turn}_v{team_version}"):
             st.subheader("💰 財務・借入（単位：千円）")
             if em_debt_now >= 0.5:
                 st.error(f"⚠️ 警告: 緊急借入金（年利20%）が {fmt_int_clean(em_debt_now)} 千円 あります。新規借入にマイナスを入力して優先返済してください。")
-            st.caption(f"現在の借入残高：通常借入 {fmt_int_clean(normal_debt_now)} 千円 ／ 緊急借入 {fmt_int_clean(em_debt_now)} 千円（返済上限：{max_repay:,.0f} 千円）")
-            borrowing = st.number_input(
-                "新規借入額 [千円] (返済する場合はマイナス)",
-                min_value=-max_repay,
-                value=default_borrowing,
-                step=10000
+            st.caption(
+                f"現在の借入残高：通常借入 {fmt_int_clean(normal_debt_now)} 千円 ／ 緊急借入 {fmt_int_clean(em_debt_now)} 千円"
+                f"（借入上限：{max_debt_limit:,.0f} 千円 ＝ {max_debt_limit/100000:.1f}億円 ／ "
+                f"新規借入可能枠：{max_new_borrow:,.0f} 千円 ／ 返済上限：{max_repay:,.0f} 千円）"
             )
+            if max_repay == 0 and max_new_borrow == 0:
+                st.info("現在の借入上限が 0 千円のため、新規借入はできません。")
+                borrowing = 0
+            else:
+                borrowing = st.number_input(
+                    "新規借入額 [千円] (返済する場合はマイナス)",
+                    min_value=-max_repay,
+                    max_value=max_new_borrow,
+                    value=default_borrowing,
+                    step=10000
+                )
 
             c_gen, c_mid, c_adv = st.columns(3)
 
@@ -2293,7 +2339,13 @@ elif user_role == "ゲーム管理者":
                         continue
 
                     em_debt = safe_float(t_data.get('emergency_debt', 0))
-                    borrowing = -int(math.ceil(em_debt)) if em_debt > 0 else random.choice([0, 0, 10000, 20000, 50000])
+                    normal_debt = safe_float(t_data.get('debt', 0))
+                    avail_borrow = max(0, int(math.floor(max_debt_limit - (normal_debt + em_debt))))
+                    if em_debt > 0:
+                        borrowing = -int(math.ceil(em_debt))
+                    else:
+                        borrow_choices = [b for b in [0, 0, 10000, 20000, 50000] if b <= avail_borrow] or [0]
+                        borrowing = random.choice(borrow_choices)
 
                     gen_invest = random.choice([10000, 15000, 20000]) if is_first else random.choice([0, 0, 5000, 10000])
                     gen_hire = random.randint(1, 3) if is_first else random.choice([0, 0, 1])
@@ -2388,7 +2440,7 @@ elif user_role == "ゲーム管理者":
                         st.session_state["admin_flash"] = ("error", f"参加名簿の保存に失敗しました: {e}")
                     st.rerun()
 
-        st.subheader("⚙️ マクロ環境コントロール (需要・生産効率・ブランド維持・R&D・資本コスト)")
+        st.subheader("⚙️ マクロ環境コントロール (需要・生産効率・ブランド維持・R&D・資本コスト・借入上限)")
         col_d1, col_d2, col_d3 = st.columns(3)
         with col_d1:
             gen_demand = st.number_input("汎用 総需要 [個]", min_value=0, value=max(0, safe_int(m_param(market, 'gen_total_demand'))), step=1000)
@@ -2409,7 +2461,18 @@ elif user_role == "ゲーム管理者":
             adv_fail_input = st.slider("先端 R&D失敗確率 (%)", 0, 80, clamp(adv_fail_pct, 0, 80), 5)
             adv_great_input = st.slider("先端 R&D大成功(3倍)確率 (%)", 0, 50, clamp(adv_great_pct, 0, 50), 5)
 
-        coe_input = st.slider("企業価値算定の資本コスト（株主期待収益率 %）", 5, 25, clamp(coe_pct, 5, 25), 1)
+        col_f1, col_f2 = st.columns(2)
+        with col_f1:
+            coe_input = st.slider("企業価値算定の資本コスト（株主期待収益率 %）", 5, 25, clamp(coe_pct, 5, 25), 1)
+        with col_f2:
+            max_debt_input = st.slider(
+                "借入金の上限（融資枠） [千円]（100,000千円＝1億円）",
+                min_value=0,
+                max_value=3000000,
+                value=clamp(max_debt_limit, 0, 3000000),
+                step=100000
+            )
+            st.caption(f"設定中の借入上限：**{max_debt_input:,} 千円（{max_debt_input/100000:.1f} 億円）**")
 
         if st.button("市場環境を保存"):
             if gen_demand < 0 or mid_demand < 0 or adv_demand < 0:
@@ -2428,9 +2491,10 @@ elif user_role == "ゲーム管理者":
                         'adv_total_demand': int(adv_demand), 'adv_bottleneck_factor': float(adv_factor),
                         'adv_share_carryover_rate': round(adv_carry_input / 100.0, 2),
                         'adv_rd_fail_rate': round(adv_fail_input / 100.0, 2), 'adv_rd_great_rate': round(adv_great_input / 100.0, 2),
-                        'cost_of_equity': round(coe_input / 100.0, 2)
+                        'cost_of_equity': round(coe_input / 100.0, 2),
+                        'max_debt_limit': int(max_debt_input)
                     })
-                    st.session_state["admin_flash"] = ("success", "市場環境（需要・生産効率・ブランド維持率・R&D確率・資本コスト）を保存しました。")
+                    st.session_state["admin_flash"] = ("success", "市場環境（需要・生産効率・ブランド維持率・R&D確率・資本コスト・借入上限）を保存しました。")
                 except Exception as e:
                     st.session_state["admin_flash"] = ("error", f"市場環境の保存に失敗しました: {e}")
                 st.rerun()
