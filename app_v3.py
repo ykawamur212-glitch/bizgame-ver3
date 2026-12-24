@@ -7,6 +7,8 @@ import os
 import math
 import random
 import base64
+import io
+import json
 import html
 from datetime import datetime, timezone, timedelta
 
@@ -443,6 +445,323 @@ def render_segment_sticky_table(df_seg):
         + "</table></div>"
     )
     st.markdown(table_html, unsafe_allow_html=True)
+
+def format_rd_status_export(status):
+    """エクスポート用のR&D判定ラベル"""
+    mapping = {
+        "great_success": "大成功(3倍)",
+        "success": "成功",
+        "fail": "失敗",
+        "none": "未実施",
+    }
+    return mapping.get(status, str(status or ""))
+
+def build_export_json_bytes(market, all_teams_data):
+    """全データの生バックアップ（JSONバイト列）を生成"""
+    payload = {
+        "exported_at": now_jst_str(),
+        "market_state": market,
+        "teams": all_teams_data,
+    }
+    return json.dumps(payload, ensure_ascii=False, indent=2, default=str).encode("utf-8")
+
+def build_export_excel_bytes(market, active_teams_list, all_teams_data):
+    """管理者用：全データを5シートのExcel（.xlsx）バイト列として生成"""
+    from openpyxl.styles import Font, PatternFill, Alignment
+
+    current_turn = safe_int(market.get('turn', 1), 1)
+    team_order = [t for t in ALL_TEAM_NAMES if t in all_teams_data]
+    for t in sorted(all_teams_data.keys()):
+        if t not in team_order:
+            team_order.append(t)
+
+    # シート1: 参加者名簿_現況
+    roster_rows = []
+    for t_name in team_order:
+        td = all_teams_data[t_name]
+        mems = get_team_members(td)
+        roster_rows.append({
+            "チーム": t_name,
+            "参加対象": "参加" if t_name in active_teams_list else "対象外",
+            "会社名": str(td.get("company_name", "")).strip(),
+            "社員1": mems[0],
+            "社員2": mems[1],
+            "社員3": mems[2],
+            "社員4": mems[3],
+            "社員5": mems[4],
+            "最新_企業価値(千円)": safe_float(td.get("corporate_value", 0)),
+            "最新_現預金(千円)": safe_float(td.get("cash", 0)),
+            "最新_利益剰余金(千円)": safe_float(td.get("retained_earnings", 0)),
+            "最新_通常借入(千円)": safe_float(td.get("debt", 0)),
+            "最新_緊急借入(千円)": safe_float(td.get("emergency_debt", 0)),
+            "提出状況(現在期)": "提出済" if is_submitted_for_turn(td, current_turn) else "未提出",
+            "最終更新時刻": str(td.get("decision_updated_at", "")),
+        })
+    df_roster = pd.DataFrame(roster_rows)
+
+    # シート2: 全期_意思決定入力履歴（過去期＋現在期）
+    decision_rows = []
+    for t_name in team_order:
+        td = all_teams_data[t_name]
+        comp_name = str(td.get("company_name", "")).strip()
+        hist = td.get("history") or {}
+        turns = sorted([int(k) for k in hist.keys() if str(k).isdigit()])
+
+        for t_num in turns:
+            h = hist[str(t_num)]
+            saved_dec = h.get("decision")
+            if isinstance(saved_dec, dict) and len(saved_dec) > 0:
+                decision_rows.append({
+                    "期": t_num,
+                    "チーム": t_name,
+                    "会社名": comp_name,
+                    "区分": "確定済",
+                    "更新時刻": str(h.get("decision_updated_at", "")),
+                    "新規借入・返済(千円)": safe_float(saved_dec.get("borrowing", 0)),
+                    "汎用_設備投資(千円)": safe_float(saved_dec.get("gen_invest", 0)),
+                    "汎用_材料発注(個)": safe_int(saved_dec.get("gen_mat", 0)),
+                    "汎用_採用(人)": safe_int(saved_dec.get("gen_hire", 0)),
+                    "汎用_解雇(人)": safe_int(saved_dec.get("gen_fire", 0)),
+                    "汎用_販売単価(千円)": safe_float(saved_dec.get("gen_price", 0)),
+                    "汎用_広告費(千円)": safe_float(saved_dec.get("gen_sga", 0)),
+                    "汎用_R&D(千円)": safe_float(saved_dec.get("gen_rd", 0)),
+                    "中間_設備投資(千円)": safe_float(saved_dec.get("mid_invest", 0)),
+                    "中間_材料発注(個)": safe_int(saved_dec.get("mid_mat", 0)),
+                    "中間_採用(人)": safe_int(saved_dec.get("mid_hire", 0)),
+                    "中間_解雇(人)": safe_int(saved_dec.get("mid_fire", 0)),
+                    "中間_販売単価(千円)": safe_float(saved_dec.get("mid_price", 0)),
+                    "中間_広告費(千円)": safe_float(saved_dec.get("mid_sga", 0)),
+                    "中間_R&D(千円)": safe_float(saved_dec.get("mid_rd", 0)),
+                    "先端_設備投資(千円)": safe_float(saved_dec.get("adv_invest", 0)),
+                    "先端_材料発注(個)": safe_int(saved_dec.get("adv_mat", 0)),
+                    "先端_採用(人)": safe_int(saved_dec.get("adv_hire", 0)),
+                    "先端_解雇(人)": safe_int(saved_dec.get("adv_fire", 0)),
+                    "先端_販売単価(千円)": safe_float(saved_dec.get("adv_price", 0)),
+                    "先端_広告費(千円)": safe_float(saved_dec.get("adv_sga", 0)),
+                    "先端_R&D(千円)": safe_float(saved_dec.get("adv_rd", 0)),
+                })
+            else:
+                # 意思決定保存対応前に決算された過去期は履歴から復元可能な項目を出力
+                decision_rows.append({
+                    "期": t_num,
+                    "チーム": t_name,
+                    "会社名": comp_name,
+                    "区分": "確定済(履歴から復元)",
+                    "更新時刻": "",
+                    "新規借入・返済(千円)": None,
+                    "汎用_設備投資(千円)": None,
+                    "汎用_材料発注(個)": safe_int(h.get("gen_mat_purchase_qty", 0)),
+                    "汎用_採用(人)": None,
+                    "汎用_解雇(人)": None,
+                    "汎用_販売単価(千円)": safe_float(h.get("gen_price", 0)),
+                    "汎用_広告費(千円)": safe_float(h.get("gen_sga_exp", 0)),
+                    "汎用_R&D(千円)": safe_float(h.get("gen_rd_exp", 0)),
+                    "中間_設備投資(千円)": None,
+                    "中間_材料発注(個)": safe_int(h.get("mid_mat_purchase_qty", 0)),
+                    "中間_採用(人)": None,
+                    "中間_解雇(人)": None,
+                    "中間_販売単価(千円)": safe_float(h.get("mid_price", 0)),
+                    "中間_広告費(千円)": safe_float(h.get("mid_sga_exp", 0)),
+                    "中間_R&D(千円)": safe_float(h.get("mid_rd_exp", 0)),
+                    "先端_設備投資(千円)": None,
+                    "先端_材料発注(個)": safe_int(h.get("adv_mat_purchase_qty", 0)),
+                    "先端_採用(人)": None,
+                    "先端_解雇(人)": None,
+                    "先端_販売単価(千円)": safe_float(h.get("adv_price", 0)),
+                    "先端_広告費(千円)": safe_float(h.get("adv_sga_exp", 0)),
+                    "先端_R&D(千円)": safe_float(h.get("adv_rd_exp", 0)),
+                })
+
+        # 現在期（未決算）の入力データがあれば追記
+        cur_dec = td.get("current_decision") or {}
+        if isinstance(cur_dec, dict) and len(cur_dec) > 0 and safe_int(td.get("decision_turn", current_turn)) == current_turn:
+            decision_rows.append({
+                "期": current_turn,
+                "チーム": t_name,
+                "会社名": comp_name,
+                "区分": "現在期(提出済)" if is_submitted_for_turn(td, current_turn) else "現在期(下書き)",
+                "更新時刻": str(td.get("decision_updated_at", "")),
+                "新規借入・返済(千円)": safe_float(cur_dec.get("borrowing", 0)),
+                "汎用_設備投資(千円)": safe_float(cur_dec.get("gen_invest", 0)),
+                "汎用_材料発注(個)": safe_int(cur_dec.get("gen_mat", 0)),
+                "汎用_採用(人)": safe_int(cur_dec.get("gen_hire", 0)),
+                "汎用_解雇(人)": safe_int(cur_dec.get("gen_fire", 0)),
+                "汎用_販売単価(千円)": safe_float(cur_dec.get("gen_price", 0)),
+                "汎用_広告費(千円)": safe_float(cur_dec.get("gen_sga", 0)),
+                "汎用_R&D(千円)": safe_float(cur_dec.get("gen_rd", 0)),
+                "中間_設備投資(千円)": safe_float(cur_dec.get("mid_invest", 0)),
+                "中間_材料発注(個)": safe_int(cur_dec.get("mid_mat", 0)),
+                "中間_採用(人)": safe_int(cur_dec.get("mid_hire", 0)),
+                "中間_解雇(人)": safe_int(cur_dec.get("mid_fire", 0)),
+                "中間_販売単価(千円)": safe_float(cur_dec.get("mid_price", 0)),
+                "中間_広告費(千円)": safe_float(cur_dec.get("mid_sga", 0)),
+                "中間_R&D(千円)": safe_float(cur_dec.get("mid_rd", 0)),
+                "先端_設備投資(千円)": safe_float(cur_dec.get("adv_invest", 0)),
+                "先端_材料発注(個)": safe_int(cur_dec.get("adv_mat", 0)),
+                "先端_採用(人)": safe_int(cur_dec.get("adv_hire", 0)),
+                "先端_解雇(人)": safe_int(cur_dec.get("adv_fire", 0)),
+                "先端_販売単価(千円)": safe_float(cur_dec.get("adv_price", 0)),
+                "先端_広告費(千円)": safe_float(cur_dec.get("adv_sga", 0)),
+                "先端_R&D(千円)": safe_float(cur_dec.get("adv_rd", 0)),
+            })
+
+    df_decisions = pd.DataFrame(decision_rows)
+    if not df_decisions.empty:
+        df_decisions = df_decisions.sort_values(["期", "チーム"]).reset_index(drop=True)
+
+    # シート3: 全期_財務・企業価値 / シート4: 全期_セグメント詳細
+    fin_rows = []
+    seg_rows = []
+    for t_name in team_order:
+        td = all_teams_data[t_name]
+        comp_name = str(td.get("company_name", "")).strip()
+        hist = td.get("history") or {}
+        turns = sorted([int(k) for k in hist.keys() if str(k).isdigit()])
+
+        for t_num in turns:
+            h = hist[str(t_num)]
+            is_latest = (t_num == current_turn - 1)
+            bs = get_bs_snapshot(td, h, is_latest)
+            val = get_valuation_metrics(td, h, is_latest)
+
+            fin_rows.append({
+                "期": t_num,
+                "チーム": t_name,
+                "会社名": comp_name,
+                "売上高": safe_float(h.get("revenue", 0)),
+                "売上原価": safe_float(h.get("cogs", 0)),
+                "売上総利益": safe_float(h.get("gross_profit", 0)),
+                "広告・営業費": safe_float(h.get("sga", 0)),
+                "研究開発費": safe_float(h.get("rd_exp", 0)),
+                "営業利益": safe_float(h.get("op_profit", 0)),
+                "支払利息": safe_float(h.get("interest_exp", 0)),
+                "製品評価損": safe_float(h.get("prod_valuation_loss", h.get("valuation_loss", 0))),
+                "税引前当期純利益": safe_float(h.get("pre_tax_income", 0)),
+                "法人税等": safe_float(h.get("tax", 0)),
+                "当期純利益": safe_float(h.get("net_income", 0)),
+                "期末_現預金": bs["cash"],
+                "期末_材料在庫": bs["mat_inv"],
+                "期末_製品在庫": bs["prod_inv"],
+                "期末_設備簿価": bs["equip_val"],
+                "期末_総資産": bs["total_assets"],
+                "期末_通常借入金": bs["debt"],
+                "期末_緊急借入金": bs["em_debt"],
+                "期末_資本金": bs["capital"],
+                "期末_利益剰余金": bs["re"],
+                "期末_純資産簿価": bs["net_assets"],
+                "期末_自己資本比率(%)": safe_float(h.get("end_equity_ratio", h.get("equity_ratio", 0))),
+                "適用金利(%)": safe_float(h.get("interest_rate", 0)) * 100.0,
+                "未認識無形資産": val["total_intangible"],
+                "調整後純資産": val["adj_net_assets"],
+                "調整後利益": val["adj_net_income"],
+                "調整後ROE(%)": val["adj_roe"] * 100.0,
+                "調整後ROE前期比(%pt)": val["delta_roe"] * 100.0,
+                "3年後予想純資産(調整後)": val["proj_net_assets_3y"],
+                "のれん価値": val["goodwill"],
+                "企業価値": val["corporate_value"],
+            })
+
+            for seg, seg_label in [("gen", "汎用品"), ("mid", "中間品"), ("adv", "先端品")]:
+                rev = safe_float(h.get(f"{seg}_revenue", 0))
+                cogs = safe_float(h.get(f"{seg}_cogs", 0))
+                sga = safe_float(h.get(f"{seg}_sga_exp", 0))
+                rd = safe_float(h.get(f"{seg}_rd_exp", 0))
+                prod_mfg_qty = safe_int(h.get(f"{seg}_prod_mfg_qty", 0))
+                mfg_cost = safe_float(h.get(f"{seg}_mfg_cost", 0))
+                unit_mfg = (mfg_cost / prod_mfg_qty) if prod_mfg_qty > 0 else 0.0
+
+                seg_rows.append({
+                    "期": t_num,
+                    "チーム": t_name,
+                    "会社名": comp_name,
+                    "セグメント": seg_label,
+                    "販売単価": safe_float(h.get(f"{seg}_price", 0)),
+                    "割当需要(個)": safe_int(h.get(f"{seg}_alloc_demand", 0)),
+                    "販売数量(個)": safe_int(h.get(f"{seg}_sales_qty", 0)),
+                    "実績市場シェア(%)": safe_float(h.get(f"{seg}_market_share", 0)) * 100.0,
+                    "売上高": rev,
+                    "売上原価": cogs,
+                    "広告費": sga,
+                    "研究開発費": rd,
+                    "R&D判定": format_rd_status_export(h.get(f"{seg}_rd_status")),
+                    "無形資産加算額": safe_float(h.get(f"{seg}_rd_effective", 0)),
+                    "セグメント利益": (rev - cogs) - sga - rd,
+                    "期首材料棚卸高": safe_float(h.get(f"{seg}_mat_beg", 0)),
+                    "当期材料仕入高": safe_float(h.get(f"{seg}_mat_purchase", 0)),
+                    "期末材料棚卸高(評価損前)": safe_float(h.get(f"{seg}_mat_end", 0)),
+                    "当期材料費": safe_float(h.get(f"{seg}_mat_used", 0)),
+                    "当期労務費": safe_float(h.get(f"{seg}_labor", 0)),
+                    "減価償却費": safe_float(h.get(f"{seg}_dep", 0)),
+                    "材料評価損": safe_float(h.get(f"{seg}_mat_val_loss", 0)),
+                    "当期製品製造原価": mfg_cost,
+                    "遊休製造費用": safe_float(h.get(f"{seg}_idle_mfg_cost", 0)),
+                    "期首材料在庫数": safe_int(h.get(f"{seg}_mat_beg_qty", 0)),
+                    "当期材料仕入数": safe_int(h.get(f"{seg}_mat_purchase_qty", 0)),
+                    "期末材料在庫数": safe_int(h.get(f"{seg}_mat_end_qty", 0)),
+                    "期末材料在庫金額": safe_float(h.get(f"{seg}_mat_end_after_loss", h.get(f"{seg}_mat_end", 0))),
+                    "期首製品在庫数": safe_int(h.get(f"{seg}_prod_beg_qty", 0)),
+                    "当期製品完成数": prod_mfg_qty,
+                    "期末製品在庫数": safe_int(h.get(f"{seg}_prod_end_qty", 0)),
+                    "期末製品在庫金額": safe_float(h.get(f"{seg}_prod_end_val", 0)),
+                    "製品評価損": safe_float(h.get(f"{seg}_prod_val_loss", 0)),
+                    "当期完成品製造単価": unit_mfg,
+                    "期末技術者数": safe_int(h.get(f"{seg}_end_engineers", 0)),
+                    "期末設備簿価": safe_float(h.get(f"{seg}_end_equip_val", 0)),
+                    "期末無形資産": safe_float(h.get(f"{seg}_intangible_end", 0)),
+                })
+
+    df_fin = pd.DataFrame(fin_rows)
+    if not df_fin.empty:
+        df_fin = df_fin.sort_values(["期", "チーム"]).reset_index(drop=True)
+
+    df_seg = pd.DataFrame(seg_rows)
+    if not df_seg.empty:
+        df_seg = df_seg.sort_values(["期", "チーム", "セグメント"]).reset_index(drop=True)
+
+    # シート5: 市場環境設定
+    market_rows = []
+    for k, v in sorted(market.items()):
+        val_str = ", ".join(map(str, v)) if isinstance(v, list) else v
+        market_rows.append({"設定キー": k, "設定値": val_str})
+    df_market = pd.DataFrame(market_rows)
+
+    # メモリ上にExcelファイルを生成して体裁を整える
+    output = io.BytesIO()
+    with pd.ExcelWriter(output, engine="openpyxl") as writer:
+        sheets = [
+            ("参加者名簿_現況", df_roster),
+            ("全期_意思決定入力履歴", df_decisions),
+            ("全期_財務・企業価値", df_fin),
+            ("全期_セグメント詳細", df_seg),
+            ("市場環境設定", df_market),
+        ]
+        header_fill = PatternFill(start_color="1E293B", end_color="1E293B", fill_type="solid")
+        header_font = Font(bold=True, color="FFFFFF")
+        header_align = Alignment(horizontal="center", vertical="center")
+
+        for sheet_name, df_obj in sheets:
+            if df_obj.empty:
+                pd.DataFrame([{"情報": "データなし"}]).to_excel(writer, sheet_name=sheet_name, index=False)
+            else:
+                df_obj.to_excel(writer, sheet_name=sheet_name, index=False)
+            ws = writer.sheets[sheet_name]
+            ws.freeze_panes = "A2"
+            ws.auto_filter.ref = ws.dimensions
+            ws.row_dimensions[1].height = 22
+            for cell in ws[1]:
+                cell.fill = header_fill
+                cell.font = header_font
+                cell.alignment = header_align
+            for col_cells in ws.columns:
+                col_letter = col_cells[0].column_letter
+                max_len = 0
+                for c in col_cells:
+                    val_len = len(str(c.value or ""))
+                    if val_len > max_len:
+                        max_len = val_len
+                ws.column_dimensions[col_letter].width = min(max(max_len * 1.3 + 4, 10), 36)
+
+    return output.getvalue()
 
 def reset_game_data(keep_profiles=False):
     """全12チームと市場状態を第1期の初期状態へリセット（PINと市場環境設定は保持）"""
@@ -1357,6 +1676,8 @@ def tx_execute_settlement(transaction, market_ref, expected_session, expected_tu
         t_res['goodwill_value'] = goodwill_value
         t_res['corporate_value'] = corporate_value
 
+        t_res['decision'] = dict(dec)
+        t_res['decision_updated_at'] = str(t_data.get('decision_updated_at', ''))
         t_data['corporate_value'] = corporate_value
         t_data.setdefault('history', {})[str(current_turn)] = t_res
         del t_data['temp_calc']
@@ -2517,6 +2838,40 @@ elif user_role == "ゲーム管理者":
                 except Exception as e:
                     st.session_state["admin_flash"] = ("error", f"決算処理中にエラーが発生しました: {e}")
                 st.rerun()
+
+        st.markdown("---")
+        with st.expander("📥 ゲームデータの一括ダウンロード（Excel / JSON）", expanded=True):
+            st.caption("参加者名簿・全期の意思決定入力履歴・財務諸表/企業価値・セグメント詳細・市場環境設定を1冊のExcelファイルにまとめて出力します（ゲームリセット前の保存にご活用ください）。")
+            ts_file = datetime.now(JST).strftime("%Y%m%d_%H%M%S")
+            col_dl1, col_dl2 = st.columns(2)
+            with col_dl1:
+                try:
+                    excel_bytes = build_export_excel_bytes(market, active_teams_list, all_teams_data)
+                    st.download_button(
+                        label="📊 Excelファイル一括ダウンロード (.xlsx)",
+                        data=excel_bytes,
+                        file_name=f"bizgame_v3_export_{ts_file}.xlsx",
+                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                        use_container_width=True,
+                        key="admin_download_excel"
+                    )
+                except ImportError:
+                    st.warning("Excel出力には `openpyxl` が必要です。GitHub の `requirements.txt` に `openpyxl` を1行追加してください。")
+                except Exception as e:
+                    st.error(f"Excelデータの生成中にエラーが発生しました: {e}")
+            with col_dl2:
+                try:
+                    json_bytes = build_export_json_bytes(market, all_teams_data)
+                    st.download_button(
+                        label="🗄️ 生データバックアップ (.json)",
+                        data=json_bytes,
+                        file_name=f"bizgame_v3_raw_{ts_file}.json",
+                        mime="application/json",
+                        use_container_width=True,
+                        key="admin_download_json"
+                    )
+                except Exception as e:
+                    st.error(f"JSONデータの生成中にエラーが発生しました: {e}")
 
         st.markdown("---")
         with st.expander("⚠️ ゲームデータの初期化（第1期へリセット）"):
