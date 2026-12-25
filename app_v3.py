@@ -9,6 +9,7 @@ import random
 import base64
 import io
 import json
+import copy
 import html
 from datetime import datetime, timezone, timedelta
 
@@ -30,6 +31,12 @@ DEFAULT_COST_OF_EQUITY = 0.10
 
 # 借入金の上限（デフォルト 1,000,000 千円 ＝ 10億円）
 DEFAULT_MAX_DEBT_LIMIT = 1000000
+
+# 債務超過時の公的資金（無利子・資本金）注入単位（300,000 千円 ＝ 3億円）
+PUBLIC_CAPITAL_UNIT = 300000
+
+# のれん算定の持続年数（3年間で線形減価：1年目 3/3 → 2年目 2/3 → 3年目 1/3）
+GOODWILL_DURATION_YEARS = 3
 
 # 市場パラメータのフォールバック既定値（DBキー欠損時の防御用）
 DEFAULT_MARKET_PARAMS = {
@@ -227,6 +234,7 @@ def get_bs_snapshot(t_data, res, is_latest):
         debt = safe_float(res.get('end_debt', 0))
         em_debt = safe_float(res.get('end_emergency_debt', 0))
         capital = safe_float(res.get('end_capital', 100000))
+        public_capital = safe_float(res.get('end_public_capital', 0))
         re = safe_float(res.get('end_retained_earnings', 0))
     elif is_latest:
         cash = safe_float(t_data.get('cash', 0))
@@ -235,6 +243,7 @@ def get_bs_snapshot(t_data, res, is_latest):
         debt = safe_float(t_data.get('debt', 0))
         em_debt = safe_float(t_data.get('emergency_debt', 0))
         capital = safe_float(t_data.get('capital', 100000))
+        public_capital = safe_float(t_data.get('public_capital', 0))
         re = safe_float(t_data.get('retained_earnings', 0))
     else:
         cash = 0.0
@@ -243,6 +252,7 @@ def get_bs_snapshot(t_data, res, is_latest):
         debt = 0.0
         em_debt = 0.0
         capital = safe_float(t_data.get('capital', 100000))
+        public_capital = safe_float(res.get('end_public_capital', 0))
         re = safe_float(res.get('end_retained_earnings', 0))
 
     equip_val = safe_float(res.get('total_equip_value', 0))
@@ -250,38 +260,46 @@ def get_bs_snapshot(t_data, res, is_latest):
     return {
         'cash': cash, 'mat_inv': mat_inv, 'prod_inv': prod_inv, 'equip_val': equip_val,
         'total_assets': total_assets, 'debt': debt, 'em_debt': em_debt,
-        'total_liab': debt + em_debt, 'capital': capital, 're': re, 'net_assets': capital + re
+        'total_liab': debt + em_debt, 'capital': capital, 'public_capital': public_capital,
+        're': re, 'net_assets': capital + public_capital + re
     }
 
+def calc_goodwill_pv_factor(cost_of_equity, years=GOODWILL_DURATION_YEARS):
+    """のれん持続年数（years年）の線形減価・現在価値係数を返す（1年目 3/3, 2年目 2/3, 3年目 1/3）"""
+    return sum(((years - k + 1) / float(years)) / ((1.0 + cost_of_equity) ** k) for k in range(1, years + 1))
+
 def get_valuation_metrics(t_data, res, is_latest):
-    """履歴から企業価値（株主資本価値）の内訳を取得（旧データ互換あり）"""
+    """履歴から企業価値（株主資本価値）の内訳を取得（公表財務諸表ベース・旧データ互換あり）"""
     bs = get_bs_snapshot(t_data, res, is_latest)
     net_assets = bs['net_assets']
     total_intangible = safe_float(
         res.get('total_intangible_end'),
         sum(safe_float(res.get(f'{s}_intangible_end', 0)) for s in ['gen', 'mid', 'adv'])
     )
-    adj_net_assets = safe_float(res.get('end_adj_net_assets'), net_assets + total_intangible)
     goodwill = safe_float(res.get('goodwill_value', 0.0))
-    corp_value = safe_float(res.get('corporate_value'), adj_net_assets + goodwill)
-    adj_roe = safe_float(res.get('adj_roe'), safe_float(res.get('roe', 0.0)))
+    corp_value = safe_float(res.get('corporate_value'), net_assets + goodwill)
+    roe = safe_float(res.get('roe', 0.0))
+    coe = safe_float(res.get('cost_of_equity'), DEFAULT_COST_OF_EQUITY)
+    pv_factor = safe_float(res.get('goodwill_pv_factor'), calc_goodwill_pv_factor(coe))
     return {
         'net_assets': net_assets,
         'total_intangible': total_intangible,
-        'adj_net_assets': adj_net_assets,
         'goodwill': goodwill,
+        'goodwill_active': bool(res.get('goodwill_active', goodwill >= 0.5)),
+        'goodwill_pv_factor': pv_factor,
+        'residual_income': safe_float(res.get('residual_income', 0.0)),
+        'weighted_residual_income': safe_float(res.get('weighted_residual_income', 0.0)),
         'corporate_value': corp_value,
-        'adj_net_income': safe_float(res.get('adj_net_income'), safe_float(res.get('net_income', 0.0))),
-        'adj_roe': adj_roe,
-        'delta_roe': safe_float(res.get('delta_roe', 0.0)),
-        'proj_net_assets_3y': safe_float(res.get('proj_net_assets_3y'), adj_net_assets),
-        'cost_of_equity': safe_float(res.get('cost_of_equity'), DEFAULT_COST_OF_EQUITY)
+        'net_income': safe_float(res.get('net_income', 0.0)),
+        'roe': roe,
+        'cost_of_equity': coe
     }
 
 # =============================================================================
 # ▼ 財務諸表のフォーマット & 赤字ハイライト用スタイル関数
 # =============================================================================
 RED_BOLD_CSS = "color: #DC2626; font-weight: bold;"
+AMBER_BOLD_CSS = "color: #B45309; font-weight: bold;"
 
 def fmt_int_clean(val):
     """-0 表示を防ぐ整数カンマフォーマット"""
@@ -300,13 +318,15 @@ def style_single_pl(df):
     return df.style.format({"金額 (千円)": fmt_int_clean}).apply(_highlight, axis=1)
 
 def style_single_bs(df):
-    """個別B/S：現預金がマイナス、または緊急借入金が発生している場合に赤字強調"""
+    """個別B/S：現預金マイナス・緊急借入発生時に赤字強調、公的資金注入時は橙字強調"""
     def _highlight(row):
         val = safe_float(row["金額 (千円)"], 0.0)
         if row["科目"] == "現預金" and val <= -0.5:
             return ["", RED_BOLD_CSS]
         if row["科目"] == "緊急借入金 (20%)" and val >= 0.5:
             return ["", RED_BOLD_CSS]
+        if row["科目"] == "資本金（公的資金）" and val >= 0.5:
+            return ["", AMBER_BOLD_CSS]
         return ["", ""]
     return df.style.format({"金額 (千円)": fmt_int_clean}).apply(_highlight, axis=1)
 
@@ -319,12 +339,14 @@ def style_all_pl(df):
     return df.style.format({c: fmt_int_clean for c in df.columns if c != "チーム"}).apply(_highlight_col, axis=0)
 
 def style_all_bs(df):
-    """全チームB/S一覧：現預金がマイナス、または緊急借入金が発生しているセルを赤字強調"""
+    """全チームB/S一覧：現預金マイナス・緊急借入発生時に赤字強調、公的資金注入時は橙字強調"""
     def _highlight_col(col):
         if col.name == "現預金":
             return [RED_BOLD_CSS if safe_float(v, 0.0) <= -0.5 else "" for v in col]
         if col.name == "緊急借入金":
             return [RED_BOLD_CSS if safe_float(v, 0.0) >= 0.5 else "" for v in col]
+        if col.name == "資本金(公的資金)":
+            return [AMBER_BOLD_CSS if safe_float(v, 0.0) >= 0.5 else "" for v in col]
         return ["" for _ in col]
     return df.style.format({c: fmt_int_clean for c in df.columns if c != "チーム"}).apply(_highlight_col, axis=0)
 
@@ -491,6 +513,8 @@ def build_export_excel_bytes(market, active_teams_list, all_teams_data):
             "社員5": mems[4],
             "最新_企業価値(千円)": safe_float(td.get("corporate_value", 0)),
             "最新_現預金(千円)": safe_float(td.get("cash", 0)),
+            "最新_資本金(公的資金)(千円)": safe_float(td.get("public_capital", 0)),
+            "順位対象": "対象外(公的資金注入済)" if safe_float(td.get("public_capital", 0)) >= 0.5 else "通常",
             "最新_利益剰余金(千円)": safe_float(td.get("retained_earnings", 0)),
             "最新_通常借入(千円)": safe_float(td.get("debt", 0)),
             "最新_緊急借入(千円)": safe_float(td.get("emergency_debt", 0)),
@@ -647,18 +671,19 @@ def build_export_excel_bytes(market, active_teams_list, all_teams_data):
                 "期末_通常借入金": bs["debt"],
                 "期末_緊急借入金": bs["em_debt"],
                 "期末_資本金": bs["capital"],
+                "期末_資本金(公的資金)": bs["public_capital"],
+                "当期_公的資金注入額": safe_float(h.get("public_capital_injected", 0)),
                 "期末_利益剰余金": bs["re"],
                 "期末_純資産簿価": bs["net_assets"],
                 "期末_自己資本比率(%)": safe_float(h.get("end_equity_ratio", h.get("equity_ratio", 0))),
                 "適用金利(%)": safe_float(h.get("interest_rate", 0)) * 100.0,
-                "未認識無形資産": val["total_intangible"],
-                "調整後純資産": val["adj_net_assets"],
-                "調整後利益": val["adj_net_income"],
-                "調整後ROE(%)": val["adj_roe"] * 100.0,
-                "調整後ROE前期比(%pt)": val["delta_roe"] * 100.0,
-                "3年後予想純資産(調整後)": val["proj_net_assets_3y"],
+                "当期ROE(%)": val["roe"] * 100.0,
+                "当期超過利益(残余利益)": val["residual_income"],
+                "3期加重平均超過利益": val["weighted_residual_income"],
+                "のれん発動(2期連続黒字)": "発動" if val["goodwill_active"] else "対象外/消失",
                 "のれん価値": val["goodwill"],
                 "企業価値": val["corporate_value"],
+                "【参考】帳簿外無形資産": val["total_intangible"],
             })
 
             for seg, seg_label in [("gen", "汎用品"), ("mid", "中間品"), ("adv", "先端品")]:
@@ -784,6 +809,7 @@ def reset_game_data(keep_profiles=False):
             'members': members,
             'cash': 100000.0,
             'capital': 100000.0,
+            'public_capital': 0.0,
             'retained_earnings': 0.0,
             'debt': 0.0,
             'emergency_debt': 0.0,
@@ -988,13 +1014,19 @@ def render_rule_guide(market):
     st.markdown("## 📖 公式ルールガイド")
     st.caption("※本シミュレーション内の金額はすべて **千円単位**（例：100,000 千円 ＝ 1億円）で表記・入力します。")
 
+    pv_factor_display = calc_goodwill_pv_factor(get_cost_of_equity(market))
     st.markdown("### 1. ゲームの勝利条件（企業価値）")
     st.markdown(f"""
-    最終順位は、最終ターン終了時の **企業価値（株主資本価値）** で決定されます。
-    * **企業価値 ＝ 期末純資産簿価 ＋ 未認識の無形資産 ＋ のれん価値**（＝ 調整後純資産 ＋ のれん価値）
-    * **のれん価値（二重計上を排除した算定）：**
-      * 未認識の無形資産を純資産に加えた **調整後純資産**（純資産簿価 ＋ 未認識無形資産）と、R&D即時費用化を足し戻して陳腐化額を控除した **調整後利益**（当期純利益 ＋ 当期R&D費用 − 無形資産陳腐化額）から **調整後ROE** を算出します。
-      * 調整後ROEと過年度からの成長トレンドをもとに3年後の調整後純資産を推計し、株主の期待収益率（資本コスト **{coe_pct}%**）を上回る（または下回る）超過成長分を現在価値へ割り引いてのれん価値を算出します。
+    最終順位は、最終ターン終了時の **企業価値（株主資本価値）** で決定されます（公表財務諸表ベース）。
+    * **企業価値 ＝ 期末純資産簿価 ＋ のれん価値**（※帳簿外の無形資産は市場競争力にはプラスに働きますが、企業価値へは直接加算されません）。
+    * **のれん価値の付与・消失ルール：**
+      * **付与条件：** 直近 **2期連続で当期純利益がプラス（黒字）** になったタイミングで、のれんが付加されます（第1期は常に 0）。
+      * **消失条件：** その後、当期純利益が **0以下（純損失）** になった時点で、**のれんは即座に 0 へ消失**します（再度2期連続で黒字になるまで復活しません）。
+    * **のれん価値の算定方法（3期加重平均・3年線形減価PV）：**
+      1. 各期の公表当期純利益から資本コスト（**{coe_pct}%**）相当額を差し引き、**超過利益（残余利益）**を算出します（マイナスの期は 0 扱い）。
+         * 超過利益 ＝ max(0, 当期純利益 − 資本コスト {coe_pct}% × max(期首純資産簿価, 100,000 千円))
+      2. 直近3期の超過利益を **直近重視のウェイト（3 : 2 : 1、分母6固定）** で加重平均します（第2期も分母は 6 固定）。
+      3. 加重平均された超過利益が今後 **3年間かけて均等に減価**（1年目 100% → 2年目 66.7% → 3年目 33.3% → 4年目 0%）しながら持続するとみなし、資本コスト **{coe_pct}%** で現在価値に割り引いてのれん価値を算出します（現在の割引倍率：**約 {pv_factor_display:.2f}倍**）。
     """)
 
     st.markdown("### 2. 初期状態（第1期開始時）")
@@ -1043,7 +1075,7 @@ def render_rule_guide(market):
     st.markdown("### 4. 研究開発費 (R&D)・3段階判定・帳簿外無形資産")
     st.markdown(f"""
     * 研究開発費は当期の費用としてP/Lに全額計上され、B/Sには資産計上されません。
-    * 開発の成否は毎期セグメントごとに判定され、成果は **帳簿外の無形資産**（毎期20%陳腐化）として蓄積されます。無形資産は市場競争力と企業価値の両方に直接プラスに働きます。
+    * 開発の成否は毎期セグメントごとに判定され、成果は **帳簿外の無形資産**（毎期20%陳腐化）として蓄積されます。無形資産は**市場での競争力（シェア獲得）に直接プラスに働きます**（企業価値へは直接加算されず、売上・利益の獲得を通じて反映されます）。
       * **📦 汎用品：** 失敗(0倍) **{gen_fail_pct}%** ／ 通常成功(1倍) **{gen_norm_pct}%** ／ 大成功(3倍) **{gen_great_pct}%**
       * **🚙 中間品：** 失敗(0倍) **{mid_fail_pct}%** ／ 通常成功(1倍) **{mid_norm_pct}%** ／ 大成功(3倍) **{mid_great_pct}%**
       * **🚀 先端品：** 失敗(0倍) **{adv_fail_pct}%** ／ 通常成功(1倍) **{adv_norm_pct}%** ／ 大成功(3倍) **{adv_great_pct}%**
@@ -1077,12 +1109,14 @@ def render_rule_guide(market):
     * **生産ゼロ時（遊休時）の処理：** 材料不足等で生産数量が0個となった期に発生した労務費・減価償却費・材料評価損は、製品在庫へ計上せず「遊休製造費用」として当期の売上原価へ直接計上します。
     """)
 
-    st.markdown("### 6. 財務・借入上限・金利・ペナルティ")
+    st.markdown("### 6. 財務・借入上限・金利・公的資金注入（再生メカニズム）")
     st.markdown(f"""
     * **借入金の上限（融資枠）：** 現在の借入上限は **{max_debt_limit:,} 千円（{max_debt_limit/100000:.1f}億円）** です（通常借入金と緊急借入金の合計残高が上限を超える新規借入はできません。返済はいつでも可能です。上限額は市場環境に応じて管理者が調整する場合があります）。
     * **適用金利の基準：** 各期の通常借入金に適用される金利は、**期首の貸借対照表（自己資本比率）** に基づいて決定されます。
-    * **債務超過ペナルティ：** 期首純資産がマイナスの場合、適用金利が **20%** に跳ね上がります。
     * **緊急融資（自動発動）：** 期末に現預金がマイナスになった場合、不足分が年利 **20%** の「緊急借入金」として自動調達されます（次期以降、借入欄にマイナスを入力すると緊急借入金から優先返済されます）。
+    * **債務超過時の公的資金注入（再生メカニズム）：**
+      * 期末時点で純資産がマイナス（債務超過）となった場合、債務超過を解消するために必要な最小額が **`{PUBLIC_CAPITAL_UNIT:,}` 千円（3億円）単位** で **「資本金（公的資金）」** として無利子で自動注入されます（例：純資産が −50,000 千円なら 300,000 千円、−350,000 千円なら 600,000 千円が注入されます）。
+      * 公的資金が注入されたチームも**ゲームへの参加はそのまま継続**して経営再生に取り組めますが、**ランキングの順位はつかず「－位」**と表示されます。
     """)
 
 # =============================================================================
@@ -1218,6 +1252,10 @@ def tx_execute_settlement(transaction, market_ref, expected_session, expected_tu
     if unsubmitted_teams:
         return False, f"第 {current_turn} 期が未提出のチームがあります: {', '.join(unsubmitted_teams)}"
 
+    # ロールバック用に決算直前の全チーム・市場状態をディープコピーで退避
+    pre_settlement_teams = copy.deepcopy(all_teams_data)
+    pre_settlement_market = copy.deepcopy(m_data)
+
     cost_of_equity = get_cost_of_equity(m_data)
     base_ir = safe_float(m_param(m_data, 'base_interest_rate'), 0.05)
     tax_rate = safe_float(m_param(m_data, 'tax_rate'), 0.40)
@@ -1237,7 +1275,8 @@ def tx_execute_settlement(transaction, market_ref, expected_session, expected_tu
             for eq in (t_data.get(f'{s}_equipment_list') or [])
         )
         beg_assets = beg_cash + beg_mat_total + beg_prod_total + beg_equip_total
-        beg_net_assets = safe_float(t_data.get('capital', 0)) + safe_float(t_data.get('retained_earnings', 0))
+        beg_public_capital = safe_float(t_data.get('public_capital', 0))
+        beg_net_assets = safe_float(t_data.get('capital', 0)) + beg_public_capital + safe_float(t_data.get('retained_earnings', 0))
 
         if beg_net_assets < 0:
             beg_eq_ratio = 0.0
@@ -1588,18 +1627,29 @@ def tx_execute_settlement(transaction, market_ref, expected_session, expected_tu
             + tc['interest_exp'] + t_res['tax']
         )
         t_data['cash'] += (t_res['revenue'] - cash_out)
+        t_data['retained_earnings'] = safe_float(t_data.get('retained_earnings', 0)) + t_res['net_income']
+
+        # 債務超過判定と公的資金（無利子・資本金）の300,000千円単位での自動注入
+        cur_public_capital = safe_float(t_data.get('public_capital', 0))
+        pre_inj_net_assets = safe_float(t_data.get('capital', 0)) + cur_public_capital + t_data['retained_earnings']
+        public_capital_injected = 0.0
+        if pre_inj_net_assets < 0:
+            shortfall = -pre_inj_net_assets
+            inj_units = int(math.ceil(shortfall / float(PUBLIC_CAPITAL_UNIT)))
+            public_capital_injected = float(inj_units * PUBLIC_CAPITAL_UNIT)
+            cur_public_capital += public_capital_injected
+            t_data['cash'] += public_capital_injected
+        t_data['public_capital'] = cur_public_capital
 
         if t_data['cash'] < 0:
             t_data['emergency_debt'] = safe_float(t_data.get('emergency_debt', 0)) - t_data['cash']
             t_data['cash'] = 0.0
 
-        t_data['retained_earnings'] = safe_float(t_data.get('retained_earnings', 0)) + t_res['net_income']
-
         end_mat_inv = sum(safe_float(t_data[f'{s}_mat_inventory_value']) for s in ['gen', 'mid', 'adv'])
         end_prod_inv = sum(safe_float(t_data[f'{s}_prod_inventory_value']) for s in ['gen', 'mid', 'adv'])
         total_assets = t_data['cash'] + end_mat_inv + end_prod_inv + tc['equip_val']
         total_liab = safe_float(t_data.get('debt', 0)) + safe_float(t_data.get('emergency_debt', 0))
-        end_net_assets = safe_float(t_data.get('capital', 0)) + t_data['retained_earnings']
+        end_net_assets = safe_float(t_data.get('capital', 0)) + t_data['public_capital'] + t_data['retained_earnings']
 
         if abs(total_assets - (total_liab + end_net_assets)) > 1e-3:
             return False, (
@@ -1610,46 +1660,47 @@ def tx_execute_settlement(transaction, market_ref, expected_session, expected_tu
         end_eq_ratio = 0.0 if end_net_assets < 0 else ((end_net_assets / total_assets * 100.0) if total_assets > 0 else 0.0)
 
         # ---------------------------------------------------------------------
-        # 企業価値（株主資本価値）とのれん算定（無形資産込み調整後ベース・税効果なし）
+        # 企業価値（株主資本価値）とのれん算定（公表財務諸表ベース・2期連続黒字発動・3期加重平均・3年線形減価PV）
         # ---------------------------------------------------------------------
-        beg_intangible_total = sum(tc[f'{s}_intangible_beg'] for s in ['gen', 'mid', 'adv'])
-        total_intangible_decay = sum(tc[f'{s}_intangible_decay'] for s in ['gen', 'mid', 'adv'])
         total_intangible_end = sum(tc[f'{s}_intangible_end'] for s in ['gen', 'mid', 'adv'])
 
-        beg_adj_net_assets = tc['beg_net_assets'] + beg_intangible_total
-        end_adj_net_assets = end_net_assets + total_intangible_end
-        adj_net_income = t_res['net_income'] + tc['rd_exp'] - total_intangible_decay
-
-        roe_denom = max(beg_adj_net_assets, 100000.0)
-        adj_roe_curr = adj_net_income / roe_denom
+        roe_denom = max(tc['beg_net_assets'], 100000.0)
+        roe_curr = t_res['net_income'] / roe_denom
+        residual_income_curr = max(0.0, t_res['net_income'] - (cost_of_equity * roe_denom))
 
         hist_existing = t_data.get('history') or {}
-        prev_key = str(current_turn - 1)
-        if current_turn > 1 and prev_key in hist_existing:
-            prev_h = hist_existing[prev_key]
-            if 'adj_roe' in prev_h:
-                prev_roe = safe_float(prev_h['adj_roe'])
-                delta_roe = adj_roe_curr - prev_roe
-            elif 'roe' in prev_h:
-                prev_roe = safe_float(prev_h['roe'])
-                delta_roe = adj_roe_curr - prev_roe
-            else:
-                delta_roe = 0.0
-        else:
-            delta_roe = 0.0
 
-        proj_roe_1 = clamp(adj_roe_curr + 0.50 * delta_roe, -0.50, 1.00)
-        proj_roe_2 = clamp(proj_roe_1 + 0.25 * delta_roe, -0.50, 1.00)
-        proj_roe_3 = clamp(proj_roe_2 + 0.125 * delta_roe, -0.50, 1.00)
+        def _get_past_ri(turn_idx):
+            h_past = hist_existing.get(str(turn_idx))
+            if not isinstance(h_past, dict):
+                return 0.0
+            if 'residual_income' in h_past:
+                return max(0.0, safe_float(h_past.get('residual_income', 0.0)))
+            # 旧仕様で決算された過去期のフォールバック推定
+            ni_p = safe_float(h_past.get('net_income', 0.0))
+            end_na_p = safe_float(h_past.get('end_capital', 100000.0)) + safe_float(h_past.get('end_public_capital', 0.0)) + safe_float(h_past.get('end_retained_earnings', 0.0))
+            beg_na_est = max(end_na_p - ni_p, 100000.0)
+            coe_p = safe_float(h_past.get('cost_of_equity', cost_of_equity), cost_of_equity)
+            return max(0.0, ni_p - (coe_p * beg_na_est))
 
-        if end_adj_net_assets > 0:
-            proj_adj_net_assets_3y = end_adj_net_assets * (1.0 + proj_roe_1) * (1.0 + proj_roe_2) * (1.0 + proj_roe_3)
-            goodwill_value = (proj_adj_net_assets_3y / ((1.0 + cost_of_equity) ** 3)) - end_adj_net_assets
+        prev_h1 = hist_existing.get(str(current_turn - 1)) if current_turn >= 2 else None
+        prev_ni1 = safe_float(prev_h1.get('net_income', 0.0)) if isinstance(prev_h1, dict) else 0.0
+
+        ri_t1 = _get_past_ri(current_turn - 1) if current_turn >= 2 else 0.0
+        ri_t2 = _get_past_ri(current_turn - 2) if current_turn >= 3 else 0.0
+
+        # 2期連続で当期純利益 > 0 ならのれん発動、純損失（<= 0）なら即消失
+        goodwill_active = (current_turn >= 2) and (t_res['net_income'] > 0.0) and (prev_ni1 > 0.0)
+        # 過去3期の加重平均（直近重視 3:2:1、第2期も分母6固定）
+        weighted_ri = (3.0 * residual_income_curr + 2.0 * ri_t1 + 1.0 * ri_t2) / 6.0
+        pv_factor = calc_goodwill_pv_factor(cost_of_equity, GOODWILL_DURATION_YEARS)
+
+        if goodwill_active:
+            goodwill_value = weighted_ri * pv_factor
         else:
-            proj_adj_net_assets_3y = end_adj_net_assets
             goodwill_value = 0.0
 
-        corporate_value = end_adj_net_assets + goodwill_value
+        corporate_value = end_net_assets + goodwill_value
 
         t_res['end_cash'] = t_data['cash']
         t_res['end_mat_inv'] = end_mat_inv
@@ -1657,6 +1708,8 @@ def tx_execute_settlement(transaction, market_ref, expected_session, expected_tu
         t_res['end_debt'] = safe_float(t_data.get('debt', 0))
         t_res['end_emergency_debt'] = safe_float(t_data.get('emergency_debt', 0))
         t_res['end_capital'] = safe_float(t_data.get('capital', 0))
+        t_res['end_public_capital'] = t_data['public_capital']
+        t_res['public_capital_injected'] = public_capital_injected
         t_res['end_retained_earnings'] = t_data['retained_earnings']
         t_res['beg_equity_ratio'] = tc['beg_equity_ratio']
         t_res['end_equity_ratio'] = end_eq_ratio
@@ -1665,12 +1718,11 @@ def tx_execute_settlement(transaction, market_ref, expected_session, expected_tu
         t_res['total_equip_value'] = tc['equip_val']
         t_res['total_assets'] = total_assets
 
-        t_res['adj_net_income'] = adj_net_income
-        t_res['end_adj_net_assets'] = end_adj_net_assets
-        t_res['adj_roe'] = adj_roe_curr
-        t_res['roe'] = adj_roe_curr
-        t_res['delta_roe'] = delta_roe
-        t_res['proj_net_assets_3y'] = proj_adj_net_assets_3y
+        t_res['roe'] = roe_curr
+        t_res['residual_income'] = residual_income_curr
+        t_res['weighted_residual_income'] = weighted_ri
+        t_res['goodwill_active'] = goodwill_active
+        t_res['goodwill_pv_factor'] = pv_factor
         t_res['cost_of_equity'] = cost_of_equity
         t_res['total_intangible_end'] = total_intangible_end
         t_res['goodwill_value'] = goodwill_value
@@ -1695,6 +1747,18 @@ def tx_execute_settlement(transaction, market_ref, expected_session, expected_tu
             t_res[f'{seg}_market_share'] = actual_share
             t_data[f'{seg}_prev_share'] = actual_share
 
+    # 決算直前スナップショットを保存（1期前ロールバック用）
+    snap_doc_ref = db.collection('turn_snapshots').document(f's{expected_session}_t{current_turn}')
+    transaction.set(snap_doc_ref, {
+        'game_session_id': expected_session,
+        'turn': current_turn,
+        'active_teams': active_names,
+        'saved_at': now_jst_str(),
+        'market_state': pre_settlement_market
+    })
+    for t_name, pre_td in pre_settlement_teams.items():
+        transaction.set(snap_doc_ref.collection('teams').document(t_name), pre_td)
+
     for t_name, t_data in all_teams_data.items():
         transaction.set(team_refs[t_name], t_data)
 
@@ -1703,6 +1767,119 @@ def tx_execute_settlement(transaction, market_ref, expected_session, expected_tu
         'submission_locked': False
     })
     return True, f"第 {current_turn} 期の決算処理が完了しました（第 {current_turn + 1} 期へ移行）。"
+
+
+def get_rollback_snapshot_info(session_id, target_turn):
+    """指定されたセッション・期のロールバック用スナップショットが存在すればメタ情報を返す"""
+    if target_turn < 1:
+        return None
+    doc = db.collection('turn_snapshots').document(f's{session_id}_t{target_turn}').get()
+    return doc.to_dict() if doc.exists else None
+
+@firestore.transactional
+def tx_rollback_one_turn(transaction, market_ref, expected_session, expected_turn):
+    """直前の期（expected_turn - 1）の決算直前状態へロールバックする"""
+    m_snap = market_ref.get(transaction=transaction)
+    if not m_snap.exists:
+        return False, "市場データが見つかりません。"
+
+    m_data = m_snap.to_dict()
+    if safe_int(m_data.get('game_session_id', 1), 1) != expected_session:
+        return False, "ゲームが初期化（リセット）されています。画面を再読込してください。"
+
+    current_turn = safe_int(m_data.get('turn', 1), 1)
+    if current_turn != expected_turn:
+        return False, f"すでに第 {current_turn} 期へ状態が変化しています。画面を再読込してください。"
+
+    if current_turn <= 1:
+        return False, "現在 第 1 期 のため、これ以上前には戻せません。"
+
+    target_turn = current_turn - 1
+    snap_doc_ref = db.collection('turn_snapshots').document(f's{expected_session}_t{target_turn}')
+    s_snap = snap_doc_ref.get(transaction=transaction)
+    if not s_snap.exists or s_snap.to_dict() is None:
+        return False, f"第 {target_turn} 期のバックアップ（スナップショット）が見つからないため戻せません。"
+
+    s_data = s_snap.to_dict()
+    snap_teams = s_data.get('active_teams') or get_active_team_names(m_data)
+    restored_market = copy.deepcopy(s_data.get('market_state') or m_data)
+
+    # Read before Write: 全対象チームのスナップショットを読み込む
+    restored_teams = {}
+    missing_snap_teams = []
+    for t_name in snap_teams:
+        t_snap = snap_doc_ref.collection('teams').document(t_name).get(transaction=transaction)
+        if not t_snap.exists or t_snap.to_dict() is None:
+            missing_snap_teams.append(t_name)
+        else:
+            restored_teams[t_name] = t_snap.to_dict()
+
+    if missing_snap_teams:
+        return False, f"スナップショットの一部チームデータが欠損しているため中止しました: {', '.join(missing_snap_teams)}"
+
+    # Write: 各チームを第 target_turn 期の決算直前状態（入力内容・提出済み状態を含む）へ復元
+    ts = now_jst_str()
+    for t_name, td in restored_teams.items():
+        td['decision_version'] = safe_int(td.get('decision_version', 0)) + 1
+        td['decision_turn'] = target_turn
+        td['decision_updated_at'] = str(td.get('decision_updated_at', '')) or ts
+        transaction.set(db.collection('teams').document(t_name), td)
+
+    # 市場状態を第 target_turn 期（受付オープン状態）へ復元
+    restored_market['turn'] = target_turn
+    restored_market['submission_locked'] = False
+    restored_market['game_session_id'] = expected_session
+    transaction.set(market_ref, restored_market)
+
+    return True, (
+        f"⏪ 第 {target_turn} 期（決算直前）へ戻しました。全チームの入力内容が復元されています。"
+        f"修正が必要なチームを「✏️ プレイヤー入力データの確認・修正」で編集した後、受付締切→再決算を実行してください。"
+    )
+
+@firestore.transactional
+def tx_admin_update_decision(transaction, market_ref, team_ref, expected_session, expected_turn, decision, mark_submitted=True):
+    """管理者によるプレイヤー意思決定データの代理修正・保存"""
+    m_snap = market_ref.get(transaction=transaction)
+    t_snap = team_ref.get(transaction=transaction)
+
+    if not m_snap.exists or not t_snap.exists:
+        return False, "データが見つかりません。画面を再読込してください。"
+
+    m_data = m_snap.to_dict()
+    t_data = t_snap.to_dict()
+
+    if safe_int(m_data.get('game_session_id', 1), 1) != expected_session:
+        return False, "ゲームが初期化（リセット）されています。画面を再読込してください。"
+
+    if safe_int(m_data.get('turn', 1), 1) != expected_turn:
+        return False, f"すでに第 {m_data.get('turn')} 期へ移行しています。画面を再読込してください。"
+
+    total_debt_now = safe_float(t_data.get('debt', 0)) + safe_float(t_data.get('emergency_debt', 0))
+    max_repay = int(math.ceil(max(0.0, total_debt_now)))
+    borrowing_val = safe_int(decision.get('borrowing', 0))
+    if borrowing_val < -max_repay:
+        return False, f"返済額が現在の借入残高合計（{max_repay:,.0f} 千円）を超えています。"
+
+    max_debt_limit_val = get_max_debt_limit(m_data)
+    if borrowing_val > 0 and (total_debt_now + borrowing_val) > max_debt_limit_val + 1e-6:
+        avail_borrow = max(0, int(math.floor(max_debt_limit_val - total_debt_now)))
+        return False, f"新規借入額が借入上限（{max_debt_limit_val:,.0f} 千円）を超えています（現在の新規借入可能枠：{avail_borrow:,.0f} 千円）。"
+
+    for seg, label in [('gen', '汎用品'), ('mid', '中間品'), ('adv', '先端品')]:
+        if safe_int(decision.get(f'{seg}_fire', 0)) > safe_int(t_data.get(f'{seg}_engineers', 0)):
+            return False, f"{label}の解雇人数が現在の技術者数を超えています。"
+
+    updated_at = f"{now_jst_str()} (管理者修正)"
+    current_version = safe_int(t_data.get('decision_version', 0), 0)
+    transaction.update(team_ref, {
+        'current_decision': decision,
+        'decision_submitted': bool(mark_submitted),
+        'decision_turn': expected_turn,
+        'decision_version': current_version + 1,
+        'decision_updated_at': updated_at
+    })
+    status_lbl = "提出済みとして保存" if mark_submitted else "未提出（下書き）として保存"
+    return True, f"第 {expected_turn} 期の入力データを{status_lbl}しました（{updated_at}）。"
 
 # =============================================================================
 # ▼ 共通UIコンポーネント：全チーム業績一覧 & 個別財務諸表
@@ -1737,16 +1914,16 @@ def render_single_team_fs(target_team, target_data, selected_turn, is_latest_tur
     with ot2:
         st.markdown("**貸借対照表 (B/S)（単位：千円）**")
         df_t_bs = pd.DataFrame({
-            "科目": ["現預金", "材料在庫", "製品在庫", "設備(簿価)", "【資産合計】", "通常借入金", "緊急借入金 (20%)", "【負債合計】", "資本金", "利益剰余金", "【純資産合計】"],
+            "科目": ["現預金", "材料在庫", "製品在庫", "設備(簿価)", "【資産合計】", "通常借入金", "緊急借入金 (20%)", "【負債合計】", "資本金", "資本金（公的資金）", "利益剰余金", "【純資産合計】"],
             "金額 (千円)": [
                 t_bs['cash'], t_bs['mat_inv'], t_bs['prod_inv'], t_bs['equip_val'], t_bs['total_assets'],
-                t_bs['debt'], t_bs['em_debt'], t_bs['total_liab'], t_bs['capital'], t_bs['re'], t_bs['net_assets']
+                t_bs['debt'], t_bs['em_debt'], t_bs['total_liab'], t_bs['capital'], t_bs['public_capital'], t_bs['re'], t_bs['net_assets']
             ]
         })
         st.dataframe(style_single_bs(df_t_bs), use_container_width=True, hide_index=True)
         st.caption(
-            f"※【参考・帳簿外】未認識無形資産: {fmt_int_clean(t_val['total_intangible'])} 千円 ／ "
-            f"のれん価値: {fmt_int_clean(t_val['goodwill'])} 千円 ／ 企業価値: {fmt_int_clean(t_val['corporate_value'])} 千円"
+            f"※のれん価値: {fmt_int_clean(t_val['goodwill'])} 千円 ／ 企業価値（純資産＋のれん）: {fmt_int_clean(t_val['corporate_value'])} 千円"
+            f"（参考・競争力用無形資産: {fmt_int_clean(t_val['total_intangible'])} 千円）"
         )
 
 def render_all_teams_intelligence(all_teams_data, current_turn, view_t, is_latest, key_prefix):
@@ -1771,18 +1948,18 @@ def render_all_teams_intelligence(all_teams_data, current_turn, view_t, is_lates
             val = get_valuation_metrics(t_data, h, is_latest)
             comp_name = str(t_data.get('company_name', '')).strip() or "—"
 
-            # ランキング表のみ会社名を含める
+            # ランキング表のみ会社名を含める（公的資金注入済みの場合は順位対象外）
             ranking_rows.append({
                 "チーム": t_name,
                 "会社名": comp_name,
                 "【企業価値】": val['corporate_value'],
                 "利益剰余金": bs['re'],
+                "資本金(公的資金)": bs['public_capital'],
                 "期末純資産簿価": val['net_assets'],
-                "未認識無形資産": val['total_intangible'],
                 "のれん価値": val['goodwill'],
-                "調整後ROE": val['adj_roe'] * 100.0,
-                "調整後ROE前期比": val['delta_roe'] * 100.0,
-                "3年後予想純資産(調整後)": val['proj_net_assets_3y']
+                "当期ROE": val['roe'] * 100.0,
+                "当期超過利益": val['residual_income'],
+                "3期加重平均超過利益": val['weighted_residual_income']
             })
 
             # P/L・B/S・セグメント一覧はシンプルなチーム名のみ
@@ -1800,11 +1977,11 @@ def render_all_teams_intelligence(all_teams_data, current_turn, view_t, is_lates
                 "チーム": t_name, "現預金": bs['cash'], "在庫合計": bs['mat_inv'] + bs['prod_inv'],
                 "設備(簿価)": bs['equip_val'], "【総資産】": bs['total_assets'],
                 "通常借入金": bs['debt'], "緊急借入金": bs['em_debt'],
-                "資本金": bs['capital'], "利益剰余金": bs['re'],
+                "資本金": bs['capital'], "資本金(公的資金)": bs['public_capital'], "利益剰余金": bs['re'],
                 "【純資産】": bs['net_assets'],
-                "未認識無形資産": val['total_intangible'],
                 "のれん価値": val['goodwill'],
-                "【企業価値】": val['corporate_value']
+                "【企業価値】": val['corporate_value'],
+                "【参考】無形資産": val['total_intangible']
             })
 
             for seg, label in [('gen', '汎用品'), ('mid', '中間品'), ('adv', '先端品')]:
@@ -1861,22 +2038,34 @@ def render_all_teams_intelligence(all_teams_data, current_turn, view_t, is_lates
                 key=f"{key_prefix}_rank_sort"
             )
             sort_col = "【企業価値】" if rank_sort_mode == "企業価値 順（最終順位）" else "利益剰余金"
-            df_rank = pd.DataFrame(ranking_rows).sort_values(sort_col, ascending=False).reset_index(drop=True)
-            df_rank.insert(0, "順位", [f"{i+1}位" for i in range(len(df_rank))])
+            df_raw_rank = pd.DataFrame(ranking_rows)
+            df_normal = df_raw_rank[df_raw_rank["資本金(公的資金)"] < 0.5].sort_values(sort_col, ascending=False).reset_index(drop=True)
+            df_bailed = df_raw_rank[df_raw_rank["資本金(公的資金)"] >= 0.5].sort_values(sort_col, ascending=False).reset_index(drop=True)
+            df_normal.insert(0, "順位", [f"{i+1}位" for i in range(len(df_normal))])
+            df_bailed.insert(0, "順位", ["－位" for _ in range(len(df_bailed))])
+            df_rank = pd.concat([df_normal, df_bailed], ignore_index=True)
 
             st.markdown(f"**第 {view_t} 期 {rank_sort_mode} ランキング（金額単位：千円）**")
-            st.caption("企業価値 ＝ 期末純資産簿価 ＋ 未認識無形資産 ＋ のれん価値（無形資産込み調整後ROEの成長トレンドに基づく3年後予想純資産の超過成長分の現在価値）")
+            st.caption("企業価値 ＝ 期末純資産簿価 ＋ のれん価値（※2期連続黒字でのれん発動・赤字で即消失 ／ 公的資金が注入された企業は順位対象外「－位」として末尾に表示されます）")
+
+            def _style_rank_col(col):
+                if col.name == "資本金(公的資金)":
+                    return [AMBER_BOLD_CSS if safe_float(v, 0.0) >= 0.5 else "" for v in col]
+                if col.name == "順位":
+                    return [AMBER_BOLD_CSS if str(v) == "－位" else "" for v in col]
+                return ["" for _ in col]
+
             st.dataframe(
                 df_rank.style.format({
                     "【企業価値】": fmt_int_clean,
                     "利益剰余金": fmt_int_clean,
+                    "資本金(公的資金)": fmt_int_clean,
                     "期末純資産簿価": fmt_int_clean,
-                    "未認識無形資産": fmt_int_clean,
                     "のれん価値": fmt_int_clean,
-                    "調整後ROE": "{:.1f}%",
-                    "調整後ROE前期比": "{:+.1f}%pt",
-                    "3年後予想純資産(調整後)": fmt_int_clean
-                }),
+                    "当期ROE": "{:.1f}%",
+                    "当期超過利益": fmt_int_clean,
+                    "3期加重平均超過利益": fmt_int_clean
+                }).apply(_style_rank_col, axis=0),
                 use_container_width=True,
                 hide_index=True
             )
@@ -1917,7 +2106,7 @@ def render_all_teams_intelligence(all_teams_data, current_turn, view_t, is_lates
 
     with t_bs:
         if bs_data_list:
-            st.caption("単位：千円（現預金マイナス・緊急借入発生時は赤字表示）")
+            st.caption("単位：千円（現預金マイナス・緊急借入発生時は赤字表示 ／ 公的資金注入時は橙字表示）")
             df_bs = pd.DataFrame(bs_data_list)
             st.dataframe(style_all_bs(df_bs), use_container_width=True, hide_index=True)
         else:
@@ -2209,6 +2398,18 @@ if user_role == "プレイヤー (各チーム)":
         with col_title:
             st.subheader(f"📊 第 {selected_turn} 期 業績・企業価値レポート")
 
+        inj_this_turn = safe_float(res.get('public_capital_injected', 0))
+        if inj_this_turn >= 0.5:
+            st.warning(
+                f"🏛️ **公的資金注入のお知らせ**：第 {selected_turn} 期末に債務超過となったため、"
+                f"公的資金（無利子・資本金）として **{fmt_int_clean(inj_this_turn)} 千円** が自動注入されました。"
+                "ゲームへの参加はそのまま継続できますが、ランキング順位は対象外（**－位**）となります。"
+            )
+        elif bs['public_capital'] >= 0.5:
+            st.info(
+                f"🏛️ **再生モード（公的資金注入済み）**：累計 **{fmt_int_clean(bs['public_capital'])} 千円** の公的資金が資本金に組み入れられています（ランキング順位は **－位**）。"
+            )
+
         end_eq_ratio_val = safe_float(res.get('end_equity_ratio', res.get('equity_ratio', 0)))
         beg_eq_ratio_val = res.get('beg_equity_ratio', None)
 
@@ -2224,18 +2425,14 @@ if user_role == "プレイヤー (各チーム)":
         with st.expander(f"💎 第 {selected_turn} 期 企業価値（株主資本価値）の算定内訳を見る", expanded=True):
             v1, v2, v3, v4 = st.columns(4)
             v1.metric("① 期末 純資産簿価", f"{fmt_int_clean(val['net_assets'])} 千円")
-            v2.metric("② 未認識の無形資産", f"{fmt_int_clean(val['total_intangible'])} 千円")
-            v3.metric("③ のれん価値 (超過成長PV)", f"{fmt_int_clean(val['goodwill'])} 千円")
-            v4.metric(
-                "調整後ROE / 3年後予想(調整後)",
-                f"{val['adj_roe'] * 100:.1f}%",
-                delta=f"前期比 {val['delta_roe'] * 100:+.1f}%pt ／ 3年後 {fmt_int_clean(val['proj_net_assets_3y'])} 千円",
-                delta_color="off"
-            )
+            gw_status_txt = "2期連続黒字（発動中）" if val['goodwill_active'] else "未発動／赤字消失"
+            v2.metric("② のれん価値 (3年減価PV)", f"{fmt_int_clean(val['goodwill'])} 千円", delta=gw_status_txt, delta_color="off")
+            v3.metric("当期 超過利益 / 3期加重平均", f"{fmt_int_clean(val['residual_income'])} 千円", delta=f"加重平均 {fmt_int_clean(val['weighted_residual_income'])} 千円", delta_color="off")
+            v4.metric("当期 ROE (公表ベース)", f"{val['roe'] * 100:.1f}%", delta=f"資本コスト {val['cost_of_equity']*100:.0f}% ／ 倍率 {val['goodwill_pv_factor']:.2f}倍", delta_color="off")
             st.caption(
-                f"※のれん価値は、調整後純資産（期末純資産＋未認識無形資産＝{fmt_int_clean(val['adj_net_assets'])} 千円）と調整後利益（当期純利益＋R&D費用−無形資産陳腐化額＝{fmt_int_clean(val['adj_net_income'])} 千円）から算出した"
-                f"調整後ROE（{val['adj_roe']*100:.1f}%）と前期比成長幅（{val['delta_roe']*100:+.1f}%pt）をもとに3年後の調整後純資産を推計し、"
-                f"資本コスト（{val['cost_of_equity']*100:.0f}%）を上回る（または下回る）超過成長分を現在価値に割り引いて算定しています（二重計上を排除）。"
+                f"※企業価値 ＝ 期末純資産簿価 ＋ のれん価値（公表財務諸表ベース）。"
+                f"直近2期連続で当期純利益がプラスのとき、過去3期の超過利益（マイナスは0）を 3:2:1（分母6固定）で加重平均し、"
+                f"3年間で均等に減価（100%→66.7%→33.3%）する現在価値（資本コスト {val['cost_of_equity']*100:.0f}%：約 {val['goodwill_pv_factor']:.2f}倍）をのれんとして加算します。赤字が出ると即座に0へ消失します。"
             )
 
         st.markdown(f"**🧪 第 {selected_turn} 期 研究開発（R&D）判定結果**")
@@ -2286,16 +2483,16 @@ if user_role == "プレイヤー (各チーム)":
             with col_bs:
                 st.markdown(f"**貸借対照表 (B/S) - 第 {selected_turn} 期末（単位：千円）**")
                 df_bs = pd.DataFrame({
-                    "科目": ["現預金", "材料在庫", "製品在庫", "設備(簿価)", "【資産合計】", "通常借入金", "緊急借入金 (20%)", "【負債合計】", "資本金", "利益剰余金", "【純資産合計】"],
+                    "科目": ["現預金", "材料在庫", "製品在庫", "設備(簿価)", "【資産合計】", "通常借入金", "緊急借入金 (20%)", "【負債合計】", "資本金", "資本金（公的資金）", "利益剰余金", "【純資産合計】"],
                     "金額 (千円)": [
                         bs['cash'], bs['mat_inv'], bs['prod_inv'], bs['equip_val'], bs['total_assets'],
-                        bs['debt'], bs['em_debt'], bs['total_liab'], bs['capital'], bs['re'], bs['net_assets']
+                        bs['debt'], bs['em_debt'], bs['total_liab'], bs['capital'], bs['public_capital'], bs['re'], bs['net_assets']
                     ]
                 })
                 st.dataframe(style_single_bs(df_bs), use_container_width=True, hide_index=True)
                 st.caption(
-                    f"※【参考・帳簿外】未認識無形資産: {fmt_int_clean(val['total_intangible'])} 千円 ／ "
-                    f"のれん価値: {fmt_int_clean(val['goodwill'])} 千円 ／ 企業価値: {fmt_int_clean(val['corporate_value'])} 千円"
+                    f"※のれん価値: {fmt_int_clean(val['goodwill'])} 千円 ／ 企業価値（純資産＋のれん）: {fmt_int_clean(val['corporate_value'])} 千円"
+                    f"（参考・競争力用無形資産: {fmt_int_clean(val['total_intangible'])} 千円）"
                 )
 
         with tab_seg:
@@ -2424,7 +2621,7 @@ if user_role == "プレイヤー (各チーム)":
 
             st.markdown("---")
             st.markdown(f"### ④ 帳簿外 無形資産レポート (オフバランス技術・ブランド資産) (第 {selected_turn} 期 / 単位：千円)")
-            st.caption("※貸借対照表（B/S）には計上されませんが、市場での競争力および企業価値（株主資本価値）に直接加算されます。毎期20%ずつ陳腐化し、R&Dは大成功で3倍、失敗で 0 千円となります。")
+            st.caption("※貸借対照表（B/S）や企業価値には直接計上されませんが、市場での競争力（シェア獲得）にプラスに働きます。毎期20%ずつ陳腐化し、R&Dは大成功で3倍、失敗で 0 千円となります。")
             c_int1, c_int2, c_int3 = st.columns(3)
 
             def create_intangible_df(seg):
@@ -2645,6 +2842,106 @@ elif user_role == "ゲーム管理者":
     with st.expander("👥 参加チーム・会社名・社員名簿一覧を見る"):
         render_team_roster(active_teams_list, all_teams_data)
 
+    # --- 管理者向け：プレイヤー入力データの代理確認・修正 ---
+    with st.expander(f"✏️ プレイヤー入力データの確認・修正（第 {current_turn} 期 代理編集）"):
+        st.caption("入力ミスがあったチームの意思決定データを管理者が直接確認・修正できます（1期前へロールバックした後の修正にも使用します）。")
+        edit_team = st.selectbox("修正・確認するチームを選択", active_teams_list, key="admin_edit_team_sel")
+        edit_td = all_teams_data.get(edit_team)
+        if not edit_td:
+            st.error(f"{edit_team} のデータが見つかりません。")
+        else:
+            edit_sub = is_submitted_for_turn(edit_td, current_turn)
+            edit_updated = edit_td.get('decision_updated_at', '記録なし')
+            st.markdown(
+                f"**対象：{format_team_label(edit_team, edit_td)}** ｜ "
+                f"提出状況：{'✅ 提出済み' if edit_sub else '⏳ 未提出'} ｜ 最終更新：{edit_updated}"
+            )
+            edit_dec = (edit_td.get('current_decision') or {}) if safe_int(edit_td.get('decision_turn', current_turn)) == current_turn else {}
+            e_em_debt = safe_float(edit_td.get('emergency_debt', 0))
+            e_norm_debt = safe_float(edit_td.get('debt', 0))
+            e_tot_debt = e_norm_debt + e_em_debt
+            e_max_repay = int(math.ceil(max(0.0, e_tot_debt)))
+            e_max_borrow = max(0, int(math.floor(max_debt_limit - e_tot_debt)))
+            e_def_borrow = clamp(safe_int(edit_dec.get('borrowing', 0)), -e_max_repay, e_max_borrow)
+            e_ver = safe_int(edit_td.get('decision_version', 0))
+
+            with st.form(f"admin_edit_form_{edit_team}_s{current_session_id}_t{current_turn}_v{e_ver}"):
+                st.caption(
+                    f"借入残高：通常 {fmt_int_clean(e_norm_debt)} 千円 ／ 緊急 {fmt_int_clean(e_em_debt)} 千円"
+                    f"（新規借入可能枠：{e_max_borrow:,.0f} 千円 ／ 返済上限：{e_max_repay:,.0f} 千円）"
+                )
+                if e_max_repay == 0 and e_max_borrow == 0:
+                    st.info("借入上限が 0 千円のため新規借入はできません。")
+                    e_borrowing = 0
+                else:
+                    e_borrowing = st.number_input(
+                        "新規借入額 [千円] (返済はマイナス)",
+                        min_value=-e_max_repay,
+                        max_value=e_max_borrow,
+                        value=e_def_borrow,
+                        step=10000
+                    )
+
+                ec1, ec2, ec3 = st.columns(3)
+                with ec1:
+                    st.markdown("**📦 汎用品 (Generic)**")
+                    e_gen_eng = max(0, safe_int(edit_td.get('gen_engineers', 0)))
+                    e_gen_invest = st.number_input("[汎用] 設備投資額 [千円]", min_value=0, value=max(0, safe_int(edit_dec.get('gen_invest', 0))), step=1000)
+                    e_gen_mat = st.number_input("[汎用] 材料発注数 [個]", min_value=0, value=max(0, safe_int(edit_dec.get('gen_mat', 0))), step=100)
+                    e_gen_hire = st.number_input("[汎用] 新規採用人数 [人]", min_value=0, value=max(0, safe_int(edit_dec.get('gen_hire', 0))), step=1)
+                    e_gen_fire = st.number_input(f"[汎用] 解雇人数 [人]（現在 {e_gen_eng}人）", min_value=0, max_value=e_gen_eng, value=clamp(safe_int(edit_dec.get('gen_fire', 0)), 0, e_gen_eng), step=1, disabled=(e_gen_eng == 0))
+                    e_gen_price = st.number_input("[汎用] 販売単価 [千円]", min_value=1, value=max(1, safe_int(edit_dec.get('gen_price', 20), 20)), step=1)
+                    e_gen_sga = st.number_input("[汎用] 広告・営業費 [千円]", min_value=0, value=max(0, safe_int(edit_dec.get('gen_sga', 1000), 1000)), step=500)
+                    e_gen_rd = st.number_input("[汎用] 研究開発費 (R&D) [千円]", min_value=0, value=max(0, safe_int(edit_dec.get('gen_rd', 0))), step=1000)
+
+                with ec2:
+                    st.markdown("**🚙 中間品 (Middle)**")
+                    e_mid_eng = max(0, safe_int(edit_td.get('mid_engineers', 0)))
+                    e_mid_invest = st.number_input("[中間] 設備投資額 [千円]", min_value=0, value=max(0, safe_int(edit_dec.get('mid_invest', 0))), step=1000)
+                    e_mid_mat = st.number_input("[中間] 材料発注数 [個]", min_value=0, value=max(0, safe_int(edit_dec.get('mid_mat', 0))), step=100)
+                    e_mid_hire = st.number_input("[中間] 新規採用人数 [人]", min_value=0, value=max(0, safe_int(edit_dec.get('mid_hire', 0))), step=1)
+                    e_mid_fire = st.number_input(f"[中間] 解雇人数 [人]（現在 {e_mid_eng}人）", min_value=0, max_value=e_mid_eng, value=clamp(safe_int(edit_dec.get('mid_fire', 0)), 0, e_mid_eng), step=1, disabled=(e_mid_eng == 0))
+                    e_mid_price = st.number_input("[中間] 販売単価 [千円]", min_value=1, value=max(1, safe_int(edit_dec.get('mid_price', 50), 50)), step=1)
+                    e_mid_sga = st.number_input("[中間] 広告・営業費 [千円]", min_value=0, value=max(0, safe_int(edit_dec.get('mid_sga', 1500), 1500)), step=500)
+                    e_mid_rd = st.number_input("[中間] 研究開発費 (R&D) [千円]", min_value=0, value=max(0, safe_int(edit_dec.get('mid_rd', 0))), step=1000)
+
+                with ec3:
+                    st.markdown("**🚀 先端品 (Advanced)**")
+                    e_adv_eng = max(0, safe_int(edit_td.get('adv_engineers', 0)))
+                    e_adv_invest = st.number_input("[先端] 設備投資額 [千円]", min_value=0, value=max(0, safe_int(edit_dec.get('adv_invest', 0))), step=1000)
+                    e_adv_mat = st.number_input("[先端] 材料発注数 [個]", min_value=0, value=max(0, safe_int(edit_dec.get('adv_mat', 0))), step=100)
+                    e_adv_hire = st.number_input("[先端] 新規採用人数 [人]", min_value=0, value=max(0, safe_int(edit_dec.get('adv_hire', 0))), step=1)
+                    e_adv_fire = st.number_input(f"[先端] 解雇人数 [人]（現在 {e_adv_eng}人）", min_value=0, max_value=e_adv_eng, value=clamp(safe_int(edit_dec.get('adv_fire', 0)), 0, e_adv_eng), step=1, disabled=(e_adv_eng == 0))
+                    e_adv_price = st.number_input("[先端] 販売単価 [千円]", min_value=1, value=max(1, safe_int(edit_dec.get('adv_price', 80), 80)), step=1)
+                    e_adv_sga = st.number_input("[先端] 広告・営業費 [千円]", min_value=0, value=max(0, safe_int(edit_dec.get('adv_sga', 2000), 2000)), step=500)
+                    e_adv_rd = st.number_input("[先端] 研究開発費 (R&D) [千円]", min_value=0, value=max(0, safe_int(edit_dec.get('adv_rd', 0))), step=1000)
+
+                b_col1, b_col2 = st.columns(2)
+                save_as_sub = b_col1.form_submit_button("💾 この内容で保存（提出済みにする）", type="primary", use_container_width=True)
+                save_as_draft = b_col2.form_submit_button("↩️ 保存して未提出に戻す（学生に再入力させる）", use_container_width=True)
+
+                if save_as_sub or save_as_draft:
+                    edited_payload = {
+                        'borrowing': e_borrowing,
+                        'gen_invest': e_gen_invest, 'gen_mat': e_gen_mat, 'gen_hire': e_gen_hire, 'gen_fire': e_gen_fire, 'gen_price': e_gen_price, 'gen_sga': e_gen_sga, 'gen_rd': e_gen_rd,
+                        'mid_invest': e_mid_invest, 'mid_mat': e_mid_mat, 'mid_hire': e_mid_hire, 'mid_fire': e_mid_fire, 'mid_price': e_mid_price, 'mid_sga': e_mid_sga, 'mid_rd': e_mid_rd,
+                        'adv_invest': e_adv_invest, 'adv_mat': e_adv_mat, 'adv_hire': e_adv_hire, 'adv_fire': e_adv_fire, 'adv_price': e_adv_price, 'adv_sga': e_adv_sga, 'adv_rd': e_adv_rd
+                    }
+                    try:
+                        ok, msg = tx_admin_update_decision(
+                            db.transaction(),
+                            db.collection('market_state').document('current'),
+                            db.collection('teams').document(edit_team),
+                            current_session_id,
+                            current_turn,
+                            edited_payload,
+                            mark_submitted=save_as_sub
+                        )
+                        st.session_state["admin_flash"] = ("success" if ok else "error", f"[{edit_team}] {msg}")
+                    except Exception as e:
+                        st.session_state["admin_flash"] = ("error", f"更新中にエラーが発生しました: {e}")
+                    st.rerun()
+
     with st.expander("🧪 テスト用ツール（未提出チームの一括入力）"):
         st.caption("試験運転用です。未提出の参加チームすべてにランダムな意思決定データを自動入力し、提出済みにします。")
         if st.button("未提出チームにテストデータを一括入力する", disabled=submission_locked or bool(missing_teams)):
@@ -2838,6 +3135,42 @@ elif user_role == "ゲーム管理者":
                 except Exception as e:
                     st.session_state["admin_flash"] = ("error", f"決算処理中にエラーが発生しました: {e}")
                 st.rerun()
+
+        st.markdown("---")
+        with st.expander("⏪ 1期前へ戻す（決算取り消し・ロールバック）"):
+            if current_turn <= 1:
+                st.info("現在 第 1 期 のため、これ以上前には戻せません。")
+            else:
+                prev_turn = current_turn - 1
+                snap_info = get_rollback_snapshot_info(current_session_id, prev_turn)
+                if snap_info:
+                    saved_at_str = snap_info.get('saved_at', '記録なし')
+                    st.warning(
+                        f"第 {prev_turn} 期の決算結果を取り消し、**第 {prev_turn} 期の決算直前の状態**（全チームの入力データ提出済み状態）へ戻します。"
+                        f"（スナップショット保存時刻：{saved_at_str}）"
+                    )
+                    st.caption("※戻した後、上部の「✏️ プレイヤー入力データの確認・修正」から対象チームの入力値を修正し、再度「受付を締め切る」→「決算処理を実行」してください。")
+                    if st.button(
+                        f"⏪ 第 {prev_turn} 期（1期前）へ戻す",
+                        type="primary",
+                        key="admin_rollback_btn"
+                    ):
+                        try:
+                            ok, msg = tx_rollback_one_turn(
+                                db.transaction(),
+                                db.collection('market_state').document('current'),
+                                current_session_id,
+                                current_turn
+                            )
+                            st.session_state["admin_flash"] = ("success" if ok else "error", msg)
+                        except Exception as e:
+                            st.session_state["admin_flash"] = ("error", f"ロールバック中にエラーが発生しました: {e}")
+                        st.rerun()
+                else:
+                    st.info(
+                        f"第 {prev_turn} 期のスナップショットが見つかりません。"
+                        "（この機能を追加する前に決算された期は戻せません。次回以降の決算から1期前へのロールバックが利用可能になります）"
+                    )
 
         st.markdown("---")
         with st.expander("📥 ゲームデータの一括ダウンロード（Excel / JSON）", expanded=True):
